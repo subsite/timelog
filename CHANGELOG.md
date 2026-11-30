@@ -2,6 +2,11 @@
 
 Timelog is versioned by release date (`YYYY.MM.DD`, with `.2`, `.3`… for further releases on the same day). Every production deploy with `./deploy.sh` is a release: it adds a section here listing the commits since the previous release, and tags it `v<version>`.
 
+## 2026.11.30 (2026-11-30)
+
+- Android app: a swiped-away notification comes back, and a stopped timer's notification goes away
+- Projects: make all logged time billable or non-billable from the Edit project dialog, after a warning
+
 ## 2026.11.27.2 (2026-11-27)
 
 - Timer page: an entry's times one per line, with the pauses between them
