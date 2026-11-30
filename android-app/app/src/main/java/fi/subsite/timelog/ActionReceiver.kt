@@ -13,6 +13,10 @@ import kotlin.concurrent.thread
 /** Pause, resume and stop from the notification's buttons. */
 class ActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action == TimerService.ACTION_DISMISSED) {
+            TimerService.dismissed = true
+            return
+        }
         val action = when (intent.action) {
             TimerService.ACTION_PAUSE -> "pause"
             TimerService.ACTION_RESUME -> "resume"

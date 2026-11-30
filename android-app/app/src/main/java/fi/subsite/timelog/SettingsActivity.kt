@@ -119,7 +119,7 @@ class SettingsActivity : Activity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) {
             val manager = getSystemService(NotificationManager::class.java)
             lines += "Live updates allowed: ${manager.canPostPromotedNotifications()}"
-            val active = manager.activeNotifications.firstOrNull { it.id == TimerService.NOTIFICATION_ID }
+            val active = manager.activeNotifications.firstOrNull { it.id == TimerService.notificationId }
             if (active != null) {
                 val n = active.notification
                 lines += "Channel: ${n.channelId} · promotable: ${n.hasPromotableCharacteristics()}" +

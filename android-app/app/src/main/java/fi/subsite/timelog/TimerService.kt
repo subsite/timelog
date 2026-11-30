@@ -54,7 +54,7 @@ class TimerService : Service() {
         createChannels(this)
         getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(networkCallback)
         val listener: (TimerStatus) -> Unit = { status ->
-            getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, build(status))
+            post(status)
             scheduleTick()
         }
         notifier = listener
@@ -69,8 +69,60 @@ class TimerService : Service() {
 
     private val main = Handler(Looper.getMainLooper())
     private val tick = Runnable {
-        getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, build(TimerStore.status))
+        post(TimerStore.status)
         scheduleTick()
+    }
+
+    /** What the notification last showed; a change after the user swiped it away shows it again. */
+    private var shownKey: Any? = null
+    private var shownIdle: Boolean? = null
+
+    /**
+     * Posts the notification, under the other ID (1 or 2) and removing the old one when:
+     * - the timer starts or stops: the idle and timer notifications have their own channels,
+     *   and when the user has turned the idle one off, Android drops its posts, so updating
+     *   in place would leave the stopped timer showing. The service's own notification cannot
+     *   be cancelled, but the old one can once the service has moved to the new ID;
+     * - anything changes after the user swiped the notification away (Android 13+ allows
+     *   that for a foreground service, and updating it in place does not bring it back).
+     */
+    private fun post(status: TimerStatus) {
+        val key = status.entry?.let { listOf(it.state, it.description, it.project, it.customer) }
+        val idle = status.entry == null
+        val switch = (dismissed && key != shownKey) || idle != shownIdle
+        shownKey = key
+        shownIdle = idle
+        val notification = build(status)
+        val manager = getSystemService(NotificationManager::class.java)
+        if (switch) {
+            dismissed = false
+            val old = notificationId
+            notificationId = if (old == 1) 2 else 1
+            // Moving to a new ID does not always remove the old notification (seen on Samsung's
+            // Android 17), so leave the foreground first: that removes it, pill and all. Coming
+            // back from the background needs the battery optimization exemption on Android 12+.
+            val restart = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName)
+            if (restart) stopForeground(STOP_FOREGROUND_REMOVE)
+            try {
+                foreground(notification)
+            } catch (e: IllegalStateException) {
+                // ForegroundServiceStartNotAllowedException: keep running and show it anyway.
+                Log.w(TAG, "Could not return to the foreground", e)
+                manager.notify(notificationId, notification)
+            }
+            manager.cancel(old)
+        } else {
+            manager.notify(notificationId, notification)
+        }
+    }
+
+    private fun foreground(notification: Notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(notificationId, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(notificationId, notification)
+        }
     }
 
     private val screenReceiver = object : BroadcastReceiver() {
@@ -91,12 +143,7 @@ class TimerService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val notification = build(TimerStore.status)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
-        }
+        foreground(build(TimerStore.status))
         if (!AppSettings(this).configured) {
             stopSelf()
             return START_NOT_STICKY
@@ -223,6 +270,7 @@ class TimerService : Service() {
         )
         val builder = Notification.Builder(this, if (entry == null) CHANNEL_IDLE else CHANNEL_TIMER)
             .setContentIntent(open)
+            .setDeleteIntent(pending(ACTION_DISMISSED))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSmallIcon(R.drawable.ic_timer)
@@ -305,7 +353,12 @@ class TimerService : Service() {
         Notification.Action.Builder(Icon.createWithResource(this, icon), label, pending(name)).build()
 
     companion object {
-        const val NOTIFICATION_ID = 1
+        /** The notification's ID: 1 or 2, switched as post() describes. */
+        @Volatile var notificationId = 1
+            private set
+
+        /** Set by ActionReceiver when the user swipes the notification away. */
+        @Volatile var dismissed = false
         const val TAG = "Timelog"
         const val EXTRA_REQUEST_PROMOTED = "android.requestPromotedOngoing"
         const val CHANNEL_TIMER = "timer"
@@ -314,6 +367,7 @@ class TimerService : Service() {
         const val ACTION_PAUSE = "fi.subsite.timelog.PAUSE"
         const val ACTION_RESUME = "fi.subsite.timelog.RESUME"
         const val ACTION_STOP = "fi.subsite.timelog.STOP"
+        const val ACTION_DISMISSED = "fi.subsite.timelog.DISMISSED"
 
         fun start(context: Context, reconnect: Boolean = false) {
             val intent = Intent(context, TimerService::class.java)
