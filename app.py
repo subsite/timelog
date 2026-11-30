@@ -204,6 +204,8 @@ class ItemUpdate(Body):
     hourly_rate: Rate | None = None
     # Null removes the color.
     color: Color | None = None
+    # Projects only: sets the billable flag of all the project's logged entries.
+    all_billable: bool | None = None
 
 
 class TimerStart(Body):
@@ -1056,7 +1058,11 @@ def create_app(db_path=None):
                 "projects": rows(
                     conn.execute(
                         """
-                        SELECT p.*, EXISTS (SELECT 1 FROM entries e WHERE e.project_id = p.id) AS has_time
+                        SELECT p.*, EXISTS (SELECT 1 FROM entries e WHERE e.project_id = p.id) AS has_time,
+                               (SELECT COUNT(*) FROM entries e WHERE e.project_id = p.id AND e.billable)
+                                   AS billable_entries,
+                               (SELECT COUNT(*) FROM entries e WHERE e.project_id = p.id AND NOT e.billable)
+                                   AS non_billable_entries
                         FROM projects p JOIN customers c ON c.id = p.customer_id
                         WHERE c.user_id = ? ORDER BY p.name
                         """,
@@ -1084,6 +1090,8 @@ def create_app(db_path=None):
         def update_item(item_id: int, body: ItemUpdate, uid: UserId):
             if "hourly_rate" in body.model_fields_set and kind != "customers":
                 raise ApiError("Only customers have an hourly rate.")
+            if body.all_billable is not None and kind != "projects":
+                raise ApiError("Only a project's entries can be made billable or non-billable at once.")
             with writing() as conn:
                 require_row(conn, kind, item_id, uid)
                 if "hourly_rate" in body.model_fields_set:
@@ -1092,6 +1100,10 @@ def create_app(db_path=None):
                     )
                 if "color" in body.model_fields_set:
                     conn.execute(f"UPDATE {kind} SET color = ? WHERE id = ?", (body.color, item_id))
+                if body.all_billable is not None:
+                    conn.execute(
+                        "UPDATE entries SET billable = ? WHERE project_id = ?", (int(body.all_billable), item_id)
+                    )
                 if body.name is not None:
                     conn.execute(f"UPDATE {kind} SET name = ? WHERE id = ?", (body.name, item_id))
                 if body.archived is not None:

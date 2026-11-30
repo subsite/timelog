@@ -417,20 +417,57 @@ function editProject(project) {
   return new Promise((resolve) => {
     const name = h("input", { value: project.name, required: true, maxLength: 200 });
     const color = colorField(project.color);
+    // Changes the billable flag of the time already logged on the project, all entries at once:
+    // a checkbox when all its entries agree, a choice when they are mixed.
+    const yes = project.billable_entries || 0;
+    const no = project.non_billable_entries || 0;
+    const total = yes + no;
+    const entries = (n) => `${n} ${n === 1 ? "entry" : "entries"}`;
+    let billable = null;
+    let billableField = null;
+    let chosenBillable = () => null;
+    if (yes && no) {
+      billable = h(
+        "select",
+        {},
+        h("option", { value: "" }, `Leave as is (${entries(yes)} billable, ${entries(no)} non-billable)`),
+        h("option", { value: "1" }, `Make all ${entries(total)} billable`),
+        h("option", { value: "0" }, `Make all ${entries(total)} non-billable`)
+      );
+      billableField = h("label", {}, "Billable", billable);
+      chosenBillable = () => (billable.value ? billable.value === "1" : null);
+    } else if (total) {
+      billable = h("input", { type: "checkbox", checked: yes > 0 });
+      billableField = h("label", { class: "check" }, billable, "Billable");
+      chosenBillable = () => (billable.checked === yes > 0 ? null : billable.checked);
+    }
     const dlg = h(
       "dialog",
       { class: "narrow" },
       h(
         "form",
         {
-          onsubmit: (e) => {
+          onsubmit: async (e) => {
             e.preventDefault();
-            finish({ name: name.value.trim(), color: color.value });
+            const changes = { name: name.value.trim(), color: color.value };
+            const all = chosenBillable();
+            if (all !== null) {
+              const change = all ? "billable" : "non-billable";
+              const ok = await confirmAction(
+                `This makes all ${entries(total)} already logged on "${project.name}" ${change}. ` +
+                  "Reports and amounts for earlier periods change too, also for time you may already have invoiced.",
+                `Make ${change}`
+              );
+              if (!ok) return;
+              changes.all_billable = all;
+            }
+            finish(changes);
           },
         },
         h("h2", {}, "Edit project"),
         h("label", {}, "Name", name),
         h("div", { class: "field" }, h("span", { class: "field-label" }, "Color"), color.el),
+        billableField,
         h(
           "div",
           { class: "dialog-buttons" },

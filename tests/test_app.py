@@ -1162,6 +1162,32 @@ def test_customers_and_projects_have_colors(client, other):
     assert other.patch(f"/api/customers/{customer_id}", json={"color": "#000000"}).status_code == 400
 
 
+def test_project_entries_can_all_be_made_billable_or_not(client, other):
+    project_id = add_project(client)
+    other_project = add_project(client, project="Other project")
+    add_entry(client, project_id, (ts(2026, 3, 2, 9), ts(2026, 3, 2, 10)))
+    add_entry(client, project_id, (ts(2026, 3, 3, 9), ts(2026, 3, 3, 10)), billable=False)
+    untouched = add_entry(client, other_project, (ts(2026, 3, 2, 9), ts(2026, 3, 2, 10)))
+
+    def counts():
+        project = next(p for p in client.get("/api/tree").json()["projects"] if p["id"] == project_id)
+        return project["billable_entries"], project["non_billable_entries"]
+
+    assert counts() == (1, 1)
+    assert client.patch(f"/api/projects/{project_id}", json={"all_billable": False}).status_code == 200
+    assert counts() == (0, 2)
+    assert client.patch(f"/api/projects/{project_id}", json={"all_billable": True}).status_code == 200
+    assert counts() == (2, 0)
+    client.patch(f"/api/projects/{project_id}", json={"all_billable": False})
+    entries = client.get("/api/entries").json()["entries"]
+    assert next(e for e in entries if e["id"] == untouched["id"])["billable"] is True
+
+    customer_id = client.get("/api/tree").json()["customers"][0]["id"]
+    assert client.patch(f"/api/customers/{customer_id}", json={"all_billable": True}).status_code == 400
+    assert other.patch(f"/api/projects/{project_id}", json={"all_billable": True}).status_code == 400
+    assert counts() == (0, 2)
+
+
 def test_old_tables_get_color_columns(tmp_path):
     path = str(tmp_path / "old.db")
     conn = timelog.init_db(path)
