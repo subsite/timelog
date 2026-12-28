@@ -164,6 +164,9 @@ button.small { padding: 3px 9px; font-size: 13px; }
 .settings-card .settings-group { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .settings-card fieldset { border: 0; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .settings-card legend { font-weight: 600; padding: 0; margin-bottom: 6px; }
+.status-filter { border: 1px solid var(--border); border-radius: 6px; padding: 8px 12px 10px; margin: 0; display: flex; flex-direction: column; gap: 6px; }
+.status-filter legend { font-size: 13px; color: var(--muted); padding: 0 4px; }
+.status-filter .hint { margin: 2px 0 0; }
 .settings-card .hint { font-size: 13px; color: var(--muted); margin: 0; }
 /* Settings: a menu of sections on the left, the chosen section on the right. */
 .settings-layout { display: grid; grid-template-columns: 180px minmax(0, 1fr); gap: 16px; align-items: start; }
@@ -188,6 +191,8 @@ dialog {
 dialog.narrow { width: min(380px, calc(100vw - 24px)); }
 dialog::backdrop { background: rgb(0 0 0 / .45); }
 dialog form, .dialog-body { display: flex; flex-direction: column; gap: 12px; }
+.dialog-body p { white-space: pre-line; }
+.head-buttons { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
 .dialog-buttons { display: flex; gap: 8px; align-items: center; margin-top: 4px; }
 .segment-row { display: grid; grid-template-columns: 1fr 1fr 70px 32px; gap: 8px; align-items: end; }
 .segment-row .num { padding-bottom: 8px; font-size: 13px; text-align: right; }
@@ -236,9 +241,31 @@ td.group-label.level-2 { padding-left: 58px; }
 .tree, .tree ul { list-style: none; margin: 0; padding: 0; }
 .tree ul { margin-left: 22px; }
 .tree-row { display: flex; align-items: center; gap: 6px; padding: 5px 0; border-bottom: 1px solid var(--border); }
-.tree-row .name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.tree-row .name { flex: 1; min-width: 0; overflow-wrap: anywhere; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
+.tree-row .name .rate { margin-left: 4px; }
+/* GitHub marks: beside the name when they fit, otherwise on the next line. Status pills take
+   the color of their Status option on the board. */
+.pill {
+  --pill: #8b949e;
+  font-size: 12px; font-weight: 500; line-height: 18px; padding: 0 8px; border-radius: 999px; white-space: nowrap;
+  color: color-mix(in srgb, var(--pill) 60%, var(--text));
+  background: color-mix(in srgb, var(--pill) 20%, transparent);
+  border: 1px solid color-mix(in srgb, var(--pill) 50%, transparent);
+  text-decoration: none;
+}
+a.pill:hover { background: color-mix(in srgb, var(--pill) 32%, transparent); }
+.pill.blue { --pill: #1f6feb; }
+.pill.green { --pill: #2da44e; }
+.pill.yellow { --pill: #d4a72c; }
+.pill.orange { --pill: #e16f24; }
+.pill.red { --pill: #e5534b; }
+.pill.pink { --pill: #d6409f; }
+.pill.purple, .pill.closed { --pill: #8957e5; }
+main#view.manage-page { max-width: 1100px; }
 .tree-row.kind-customers .name { font-weight: 600; }
-.tree-row.archived .name { color: var(--muted); text-decoration: line-through; }
+.tree-row.archived .name { color: var(--muted); }
+.tree-row.archived .name .tag { text-decoration: line-through; }
+.tree-row.closed .name .tag { opacity: .6; }
 .archived-toggle { margin-bottom: 12px; }
 .filters label.check { align-self: end; padding-bottom: 8px; }
 
@@ -299,6 +326,7 @@ input.picker-proxy {
 
 /* Settings → API */
 .settings-card .buttons { display: flex; gap: 8px; flex-wrap: wrap; }
+.settings-card form.buttons input[type="password"] { flex: 1; min-width: 200px; }
 .api-key-row { display: flex; gap: 8px; margin: 6px 0; }
 .api-key-row .api-key { flex: 1; min-width: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .api-example { font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; padding: 8px; border-radius: 6px; background: var(--hover); margin: 6px 0 0; }

@@ -285,7 +285,7 @@ function colorField(initial) {
 
 function usableProject(projectId) {
   const { project, customer } = projectPath(projectId);
-  return project && !project.archived && !customer.archived ? projectId : null;
+  return project && !project.archived && !project.github_closed && !customer.archived ? projectId : null;
 }
 
 const lastUsableProject = () => usableProject(Number(localStorage.getItem(LAST_PROJECT_KEY)));
@@ -374,6 +374,30 @@ function editCustomer(customer) {
       placeholder: S.prefs.default_rate ? `Default: ${fmtMoney(S.prefs.default_rate)}` : "Default rate",
     });
     const color = colorField(customer.color);
+    const board = h("input", {
+      type: "url",
+      value: customer.github_project || "",
+      placeholder: "https://github.com/orgs/your-org/projects/1",
+      maxLength: 500,
+    });
+    // Which of the board's Status values become projects; all ticked means every item.
+    const options = customer.github_project && customer.github_status_options ? [...customer.github_status_options, ""] : null;
+    const chosen = customer.github_statuses;
+    const statusBoxes = (options || []).map((value) => ({
+      value,
+      box: h("input", { type: "checkbox", checked: !chosen || chosen.includes(value) }),
+    }));
+    const statusField = options
+      ? h(
+          "fieldset",
+          { class: "status-filter" },
+          h("legend", {}, "Board statuses to offer as projects"),
+          statusBoxes.map(({ value, box }) => h("label", { class: "check" }, box, value || "No status")),
+          h("p", { class: "hint" }, "Items with other statuses count as closed: not offered for new timers, but still in reports.")
+        )
+      : customer.github_project
+        ? h("p", { class: "hint" }, "The board's statuses show here after its first sync, to choose which become projects.")
+        : null;
     const dlg = h(
       "dialog",
       { class: "narrow" },
@@ -382,7 +406,20 @@ function editCustomer(customer) {
         {
           onsubmit: (e) => {
             e.preventDefault();
-            finish({ name: name.value.trim(), hourly_rate: rate.value === "" ? null : Number(rate.value), color: color.value });
+            const changes = { name: name.value.trim(), hourly_rate: rate.value === "" ? null : Number(rate.value), color: color.value };
+            const url = board.value.trim() || null;
+            if (url !== (customer.github_project || null)) changes.github_project = url;
+            else if (options) {
+              const ticked = statusBoxes.filter(({ box }) => box.checked).map(({ value }) => value);
+              if (!ticked.length) {
+                toast("Tick at least one status.");
+                return;
+              }
+              const statuses = ticked.length === statusBoxes.length ? [] : ticked;
+              const before = chosen || [];
+              if (statuses.length !== before.length || statuses.some((v) => !before.includes(v))) changes.github_statuses = statuses;
+            }
+            finish(changes);
           },
         },
         h("h2", {}, "Edit customer"),
@@ -390,6 +427,15 @@ function editCustomer(customer) {
         h("div", { class: "field" }, h("span", { class: "field-label" }, "Color"), color.el),
         h("label", {}, `Hourly rate (${currency()})`, rate),
         h("p", { class: "hint" }, "Leave empty to use the default rate from Settings."),
+        h("label", {}, "GitHub project board", board),
+        h(
+          "p",
+          { class: "hint" },
+          "The board's open issues become this customer's projects. Closed ones are no longer offered for new timers but stay in reports. Needs a token in ",
+          h("a", { href: "#settings/github" }, "Settings → GitHub"),
+          ". Leave empty to unlink; the projects stay."
+        ),
+        statusField,
         h(
           "div",
           { class: "dialog-buttons" },
@@ -541,7 +587,8 @@ function projectPicker(selectedProjectId) {
   function fill(el, items, value, kindLabel, enabled) {
     const options = [h("option", { value: "" }, `Select ${kindLabel}…`)];
     for (const item of items) {
-      options.push(h("option", { value: String(item.id) }, item.name));
+      // A project from a GitHub board shows its status there.
+      options.push(h("option", { value: String(item.id) }, item.github_status ? `${item.name} · ${item.github_status}` : item.name));
     }
     if (enabled) options.push(h("option", { value: NEW }, `+ New ${kindLabel}…`));
     el.replaceChildren(...options);
@@ -549,7 +596,8 @@ function projectPicker(selectedProjectId) {
     el.disabled = !enabled;
   }
 
-  const visible = (items, current) => items.filter((item) => !item.archived || item.id === current);
+  // Archived items, and projects whose GitHub issue is closed, are offered only when already chosen.
+  const visible = (items, current) => items.filter((item) => (!item.archived && !item.github_closed) || item.id === current);
 
   function render() {
     const customers = visible(S.tree.customers, pick.customer);
@@ -1439,6 +1487,15 @@ async function showReports() {
 
 // --- Manage page ---
 
+const PILL_COLORS = ["gray", "blue", "green", "yellow", "orange", "red", "pink", "purple"];
+
+// The class giving a project's status pill the color its Status option has on the GitHub board.
+function statusColor(project) {
+  const customer = S.tree.customers.find((c) => c.id === project.customer_id);
+  const color = String((customer?.github_status_colors || {})[project.github_status] || "gray").toLowerCase();
+  return PILL_COLORS.includes(color) ? color : "gray";
+}
+
 async function showManage() {
   let showArchived = false;
   const treeEl = h("ul", { class: "tree" });
@@ -1453,6 +1510,7 @@ async function showManage() {
       const changes = await (kind === "customers" ? editCustomer(item) : editProject(item));
       if (!changes) return;
       await api(`/api/${kind}/${item.id}`, "PATCH", changes);
+      if (changes.github_project || changes.github_statuses) await syncGitHub({ customer_id: item.id, force: true }, true);
       await rerender();
     });
     const toggleArchive = guard(async () => {
@@ -1484,12 +1542,25 @@ async function showManage() {
     });
     return h(
       "div",
-      { class: `tree-row kind-${kind}${item.archived ? " archived" : ""}` },
+      { class: `tree-row kind-${kind}${item.archived ? " archived" : ""}${item.github_closed ? " closed" : ""}` },
       h(
         "span",
         { class: "name" },
         colorTag(item.name, item.color),
-        kind === "customers" && item.hourly_rate !== null ? h("span", { class: "rate" }, `${fmtMoney(item.hourly_rate)}/h`) : null
+        kind === "customers" && item.hourly_rate !== null ? h("span", { class: "rate" }, `${fmtMoney(item.hourly_rate)}/h`) : null,
+        item.github_project
+          ? h("a", { class: "pill github", href: item.github_project, target: "_blank", rel: "noopener noreferrer", title: "Projects follow this GitHub board" }, "GitHub board")
+          : item.github_item
+            ? [
+                h("span", { class: "pill github", title: "Follows an item on the customer's GitHub board" }, "GitHub"),
+                item.github_status
+                  ? h("span", { class: `pill ${statusColor(item)}`, title: "Status on the GitHub board" }, item.github_status)
+                  : null,
+                item.github_closed
+                  ? h("span", { class: "pill closed", title: "Closed, or out of the chosen statuses, on GitHub: not offered for new timers, still in reports" }, "closed")
+                  : null,
+              ]
+            : null
       ),
       addFn ? h("button", { type: "button", class: "small", onclick: guard(addFn) }, addLabel) : null,
       h("button", { type: "button", class: "small", onclick: rename }, "Edit"),
@@ -1510,7 +1581,7 @@ async function showManage() {
   }
 
   function render() {
-    const shown = (item) => showArchived || !item.archived;
+    const shown = (item) => showArchived || (!item.archived && !item.github_closed);
     const customers = S.tree.customers.filter(shown);
     treeEl.replaceChildren(
       ...customers.map((customer) =>
@@ -1535,6 +1606,24 @@ async function showManage() {
     if (!customers.length) treeEl.replaceChildren(h("li", { class: "empty" }, "No customers yet."));
   }
 
+  const syncButton = h(
+    "button",
+    {
+      type: "button",
+      title: "Read the linked GitHub project boards now",
+      hidden: !S.tree.customers.some((c) => c.github_project),
+      onclick: guard(async () => {
+        syncButton.disabled = true;
+        try {
+          await syncGitHub({ force: true }, true);
+          await rerender();
+        } finally {
+          syncButton.disabled = false;
+        }
+      }),
+    },
+    "Sync with GitHub"
+  );
   const archivedToggle = h("input", { type: "checkbox" });
   archivedToggle.addEventListener("change", () => {
     showArchived = archivedToggle.checked;
@@ -1548,9 +1637,9 @@ async function showManage() {
       "div",
       { class: "list-head" },
       h("h1", { class: "list-title" }, "Customers and projects"),
-      h("button", { type: "button", onclick: guard(addChild("customers", "customer")) }, "+ Customer")
+      h("span", { class: "head-buttons" }, syncButton, h("button", { type: "button", onclick: guard(addChild("customers", "customer")) }, "+ Customer"))
     ),
-    h("label", { class: "check archived-toggle" }, archivedToggle, "Show archived"),
+    h("label", { class: "check archived-toggle" }, archivedToggle, S.tree.projects.some((p) => p.github_closed) ? "Show archived and closed" : "Show archived"),
     h("section", { class: "card manage-card" }, treeEl)
   );
 }
@@ -1675,6 +1764,7 @@ async function showSettings() {
     ],
     ["import", "Import from Clockify", () => [clockifyImport()]],
     ["api", "API", () => [apiKeySettings()]],
+    ["github", "GitHub", () => [gitHubSettings()]],
     [
       "about",
       "About",
@@ -1743,6 +1833,74 @@ function versionHistory() {
     () => box.replaceChildren(h("p", { class: "hint" }, "Could not load the version."))
   );
   return box;
+}
+
+// Settings → GitHub: the token for reading project boards linked to customers.
+function gitHubSettings() {
+  const link = (href, text) => h("a", { href, target: "_blank", rel: "noopener noreferrer" }, text);
+  const state = h("p", {});
+  const form = h("div", {});
+
+  function render(connected, login) {
+    state.textContent = connected
+      ? `Timelog can read your GitHub project boards${login ? ` as ${login}` : ""}.`
+      : "No GitHub token yet.";
+    const token = h("input", { type: "password", autocomplete: "off", spellcheck: false, maxLength: 500, "aria-label": "GitHub token" });
+    form.replaceChildren(
+      h(
+        "form",
+        {
+          class: "buttons",
+          onsubmit: guard(async (e) => {
+            e.preventDefault();
+            if (!token.value.trim()) throw new Error("Paste a token first.");
+            const result = await api("/api/github/token", "PUT", { token: token.value.trim() });
+            render(true, result.login);
+            await autoSyncGitHub();
+          }),
+        },
+        token,
+        h("button", { type: "submit", class: connected ? "" : "primary" }, connected ? "Replace token" : "Save token"),
+        connected
+          ? h(
+              "button",
+              {
+                type: "button",
+                class: "danger",
+                onclick: guard(async () => {
+                  if (!(await confirmAction("Remove the GitHub token? Linked boards stop syncing; their projects stay.", "Remove token"))) return;
+                  await api("/api/github/token", "DELETE");
+                  render(false);
+                }),
+              },
+              "Remove token"
+            )
+          : null
+      )
+    );
+  }
+
+  api("/api/github").then((data) => render(data.connected), () => render(false));
+  return h(
+    "div",
+    { class: "settings-group" },
+    h(
+      "p",
+      {},
+      "Link a customer to a GitHub project board in Manage → Edit, and the board's open issues become the customer's projects. Closed issues and issues taken off the board are no longer offered for new timers, but are never archived, so their time stays in reports. Boards are re-read when you open a page, at most every five minutes, or with Sync with GitHub in Manage."
+    ),
+    h(
+      "p",
+      { class: "hint" },
+      "For a private board in an organization, make a ",
+      link("https://github.com/settings/tokens", "classic token"),
+      " with the read:project and repo scopes (if the organization uses SAML sign-in, authorize the token for it), or a ",
+      link("https://github.com/settings/personal-access-tokens/new", "fine-grained token"),
+      " owned by the organization with read access to Projects and to the repositories' Issues. The token is stored on this server so it can read the boards; it is never shown again or included in the data download."
+    ),
+    state,
+    form
+  );
 }
 
 // Settings → API: make, replace or remove the key that lets scripts read the running timer.
@@ -1922,6 +2080,49 @@ function clockifyImport() {
   );
 }
 
+// --- GitHub project boards ---
+
+// Brings the projects of customers linked to GitHub boards up to date. With report, problems and
+// what changed are shown in a dialog; otherwise (the automatic sync) problems are only logged.
+async function syncGitHub(body = {}, report = false) {
+  const result = await api("/api/github/sync", "POST", body);
+  for (const problem of result.errors) console.warn(`GitHub sync of ${problem.customer}: ${problem.error}`);
+  if (report) {
+    const lines = [
+      ...result.synced.map((c) => {
+        const parts = [["added", c.added], ["renamed", c.renamed], ["closed", c.closed], ["reopened", c.reopened], ["changed status", c.moved]]
+          .filter(([, n]) => n)
+          .map(([what, n]) => `${n} ${what}`);
+        return `${c.customer}: ${parts.length ? parts.join(", ") : "up to date"}.`;
+      }),
+      ...result.errors.map((problem) => `${problem.customer}: ${problem.error}`),
+    ];
+    if (lines.length) await confirmAction(lines.join("\n"), null);
+  }
+  return result;
+}
+
+let gitHubSyncing = false;
+
+// Opening a page re-reads linked boards now and then (the server skips recently synced ones).
+async function autoSyncGitHub() {
+  if (gitHubSyncing || !S.tree.customers.some((c) => c.github_project && !c.archived)) return;
+  gitHubSyncing = true;
+  try {
+    const result = await syncGitHub();
+    if (!result.changed) return;
+    await loadTree();
+    if (S.route === "manage" && !document.querySelector("dialog[open]")) await showManage();
+    const card = document.getElementById("timer-card");
+    const typed = card && [...card.querySelectorAll("input:not([type=checkbox])")].some((input) => input.value);
+    if (S.route === "timer" && !S.active && card && !card.contains(document.activeElement) && !typed) renderTimerCard();
+  } catch (err) {
+    console.warn("GitHub sync failed:", err.message);
+  } finally {
+    gitHubSyncing = false;
+  }
+}
+
 // --- Routing and clock ---
 
 const routes = { timer: showTimer, reports: showReports, manage: showManage, settings: showSettings };
@@ -1930,12 +2131,14 @@ const navigate = guard(async () => {
   const route = location.hash.slice(1).split("/")[0];
   S.route = routes[route] ? route : "timer";
   view.classList.toggle("timer-page", S.route === "timer");
+  view.classList.toggle("manage-page", S.route === "manage");
   for (const link of document.querySelectorAll("[data-route]")) {
     link.classList.toggle("current", link.dataset.route === S.route);
   }
   await loadTree();
   renderNavTimer();
   await routes[S.route]();
+  autoSyncGitHub();
 });
 
 setInterval(() => {

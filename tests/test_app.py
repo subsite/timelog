@@ -1188,6 +1188,210 @@ def test_project_entries_can_all_be_made_billable_or_not(client, other):
     assert counts() == (0, 2)
 
 
+class FakeGitHubBoards:
+    """Stands in for timelog.github_graphql: boards by (owner, number), read with token "ghp_good"."""
+
+    def __init__(self):
+        self.boards = {}
+        self.calls = 0
+
+    def item(self, board, item_id, number, title, state="OPEN", archived=False, repo="acme/site", status=None):
+        self.boards.setdefault(board, []).append({
+            "id": item_id,
+            "isArchived": archived,
+            "status": {"name": status} if status else None,
+            "content": {"__typename": "Issue", "number": number, "title": title, "state": state,
+                        "repository": {"nameWithOwner": repo}},
+        })
+
+    def __call__(self, token, query, variables=None):
+        self.calls += 1
+        if token != "ghp_good":
+            raise timelog.GitHubError("GitHub did not accept the token.")
+        # Read-only: Timelog never changes anything on GitHub.
+        assert "mutation" not in query
+        if "viewer" in query:
+            return {"viewer": {"login": "someone"}}
+        assert "organization(login" in query
+        nodes = self.boards.get((variables["login"], variables["number"]))
+        if nodes is None:
+            return {"owner": {"projectV2": None}}
+        # Two items per page, to go through paging.
+        start = int(variables["after"] or 0)
+        page = nodes[start:start + 2]
+        more = start + 2 < len(nodes)
+        options = [{"name": "Todo", "color": "GREEN"}, {"name": "In progress", "color": "YELLOW"}, {"name": "Done", "color": "PURPLE"}]
+        return {"owner": {"projectV2": {"title": "Board", "statusField": {"options": options}, "items": {
+            "pageInfo": {"hasNextPage": more, "endCursor": str(start + 2) if more else None},
+            "nodes": page,
+        }}}}
+
+
+@pytest.fixture
+def boards(monkeypatch):
+    fake = FakeGitHubBoards()
+    monkeypatch.setattr(timelog, "github_graphql", fake)
+    return fake
+
+
+def test_github_board_issues_become_projects(client, other, boards, clock):
+    clock.value = ts(2026, 3, 2, 12)
+    board = "https://github.com/orgs/acme/projects/3"
+    boards.item(("acme", 3), "I1", 1, "Fix login")
+    boards.item(("acme", 3), "I2", 2, "Old bug", state="CLOSED")
+    boards.item(("acme", 3), "I3", 3, "Add export")
+    boards.boards[("acme", 3)].append({"id": "D1", "isArchived": False, "content": {"__typename": "DraftIssue", "title": "Idea"}})
+    boards.boards[("acme", 3)].append({"id": "P1", "isArchived": False, "content": {"__typename": "PullRequest"}})
+
+    assert client.get("/api/github").json() == {"connected": False}
+    assert client.put("/api/github/token", json={"token": "nope"}).status_code == 400
+    assert client.put("/api/github/token", json={"token": "ghp_good"}).json() == {"connected": True, "login": "someone"}
+    assert client.get("/api/github").json() == {"connected": True}
+
+    add_project(client)  # Acme / Website, made by hand
+    customer_id = client.get("/api/tree").json()["customers"][0]["id"]
+    bad = client.patch(f"/api/customers/{customer_id}", json={"github_project": "https://github.com/acme/site"})
+    assert bad.status_code == 400
+    linked = client.patch(f"/api/customers/{customer_id}", json={"github_project": board + "/views/2?layout=table"})
+    assert linked.json()["github_project"] == board
+    assert other.post("/api/github/sync", json={"customer_id": customer_id}).status_code == 400
+
+    result = client.post("/api/github/sync", json={}).json()
+    assert result["errors"] == [] and result["changed"]
+    assert result["synced"][0]["added"] == 3
+
+    def projects():
+        tree = client.get("/api/tree").json()
+        return {p["name"]: (p["github_closed"], p["github_item"]) for p in tree["projects"]}
+
+    assert projects() == {"Website": (0, None), "#1 Fix login": (0, "I1"), "#3 Add export": (0, "I3"), "Idea": (0, "D1")}
+
+    # Within the interval nothing is read again, unless forced.
+    calls = boards.calls
+    assert client.post("/api/github/sync", json={}).json()["synced"] == []
+    assert boards.calls == calls
+
+    project_id = next(p["id"] for p in client.get("/api/tree").json()["projects"] if p["github_item"] == "I1")
+    add_entry(client, project_id, (ts(2026, 3, 2, 9), ts(2026, 3, 2, 10)))
+    nodes = boards.boards[("acme", 3)]
+    nodes[0]["content"]["title"] = "Fix the login"
+    nodes[0]["content"]["state"] = "CLOSED"
+    nodes[1]["content"]["state"] = "OPEN"
+    del nodes[2]  # Add export left the board
+    clock.value += timelog.GITHUB_SYNC_INTERVAL
+    result = client.post("/api/github/sync", json={}).json()
+    assert result["synced"][0] == {"customer_id": customer_id, "customer": "Acme", "added": 1, "renamed": 1, "closed": 2, "reopened": 0, "moved": 0}
+    assert projects() == {
+        "Website": (0, None), "#1 Fix the login": (1, "I1"), "#2 Old bug": (0, "I2"),
+        "#3 Add export": (1, "I3"), "Idea": (0, "D1"),
+    }
+    # The renamed, closed project keeps its logged time, is never archived, and stays in reports
+    # without "Show archived"; it is only left out of what clients offer to start.
+    assert client.get("/api/entries").json()["entries"][0]["project_id"] == project_id
+    assert not any(p["archived"] for p in client.get("/api/tree").json()["projects"])
+    report = client.get("/api/report", params={
+        "start": "2026-03-01", "end": "2026-03-31", "tz": "Europe/Helsinki", "include_archived": "false",
+        "group1": "project",
+    }).json()
+    assert report["total"]["seconds"] == 3600
+
+    nodes[0]["content"]["state"] = "OPEN"
+    result = client.post("/api/github/sync", json={"force": True}).json()
+    assert result["synced"][0]["reopened"] == 1
+
+    # Unlinking keeps the projects as ordinary, open ones.
+    client.patch(f"/api/customers/{customer_id}", json={"github_project": None})
+    assert set(projects().values()) == {(0, None)}
+    assert client.post("/api/github/sync", json={"force": True}).json()["synced"] == []
+
+
+def test_github_status_filter(client, boards):
+    add_project(client)
+    customer_id = client.get("/api/tree").json()["customers"][0]["id"]
+    boards.item(("acme", 1), "I1", 1, "Planned", status="Todo")
+    boards.item(("acme", 1), "I2", 2, "Doing", status="In progress")
+    boards.item(("acme", 1), "I3", 3, "Unsorted")
+    client.put("/api/github/token", json={"token": "ghp_good"})
+    client.patch(f"/api/customers/{customer_id}", json={"github_project": "https://github.com/orgs/acme/projects/1"})
+    client.post("/api/github/sync", json={})
+
+    def state():
+        tree = client.get("/api/tree").json()
+        names = {p["name"]: p["github_closed"] for p in tree["projects"] if p["github_item"]}
+        return tree["customers"][0], names
+
+    customer, names = state()
+    assert customer["github_status_options"] == ["Todo", "In progress", "Done"]
+    assert customer["github_status_colors"] == {"Todo": "GREEN", "In progress": "YELLOW", "Done": "PURPLE"}
+    assert customer["github_statuses"] is None
+    assert names == {"#1 Planned": 0, "#2 Doing": 0, "#3 Unsorted": 0}
+
+    # Only "In progress": the others count as closed, on the next sync.
+    changed = client.patch(f"/api/customers/{customer_id}", json={"github_statuses": ["In progress"]}).json()
+    assert changed["github_statuses"] == ["In progress"]
+    client.post("/api/github/sync", json={})
+    assert state()[1] == {"#1 Planned": 1, "#2 Doing": 0, "#3 Unsorted": 1}
+
+    # Each project shows its item's status, and follows it when the item moves on the board.
+    statuses = lambda: {p["name"]: p["github_status"] for p in client.get("/api/tree").json()["projects"] if p["github_item"]}
+    assert statuses() == {"#1 Planned": "Todo", "#2 Doing": "In progress", "#3 Unsorted": None}
+    boards.boards[("acme", 1)][0]["status"] = {"name": "In progress"}
+    moved = client.post("/api/github/sync", json={"force": True}).json()
+    assert moved["synced"][0]["moved"] == 1 and moved["synced"][0]["reopened"] == 1 and moved["changed"]
+    assert statuses()["#1 Planned"] == "In progress"
+    boards.boards[("acme", 1)][0]["status"] = {"name": "Todo"}
+    client.post("/api/github/sync", json={"force": True})
+
+    # "" stands for items without a status.
+    client.patch(f"/api/customers/{customer_id}", json={"github_statuses": ["In progress", ""]})
+    client.post("/api/github/sync", json={})
+    assert state()[1] == {"#1 Planned": 1, "#2 Doing": 0, "#3 Unsorted": 0}
+
+    # An empty list goes back to every item.
+    client.patch(f"/api/customers/{customer_id}", json={"github_statuses": []})
+    assert state()[0]["github_statuses"] is None
+    client.post("/api/github/sync", json={})
+    assert set(state()[1].values()) == {0}
+
+    project_id = client.get("/api/tree").json()["projects"][0]["id"]
+    assert client.patch(f"/api/projects/{project_id}", json={"github_statuses": ["Todo"]}).status_code == 400
+
+
+def test_github_sync_reports_problems(client, boards):
+    add_project(client)
+    customer_id = client.get("/api/tree").json()["customers"][0]["id"]
+    client.patch(f"/api/customers/{customer_id}", json={"github_project": "https://github.com/orgs/acme/projects/9"})
+    # No token yet.
+    assert client.post("/api/github/sync", json={}).status_code == 400
+    client.put("/api/github/token", json={"token": "ghp_good"})
+    result = client.post("/api/github/sync", json={}).json()
+    assert result["synced"] == [] and "did not find the board" in result["errors"][0]["error"]
+    project_id = add_project(client, project="Other")
+    assert client.patch(f"/api/projects/{project_id}", json={"github_project": None}).status_code == 400
+
+
+def test_github_names_never_clash(client, boards):
+    add_project(client, project="#1 Fix login")
+    customer_id = client.get("/api/tree").json()["customers"][0]["id"]
+    boards.item(("acme", 1), "I1", 1, "Fix login")
+    boards.item(("acme", 1), "I2", 1, "Fix login", repo="acme/app")
+    client.put("/api/github/token", json={"token": "ghp_good"})
+    client.patch(f"/api/customers/{customer_id}", json={"github_project": "https://github.com/orgs/acme/projects/1"})
+    client.post("/api/github/sync", json={})
+    names = sorted(p["name"] for p in client.get("/api/tree").json()["projects"])
+    assert names == ["#1 Fix login", "#1 Fix login (acme/app)", "#1 Fix login (acme/site)"]
+
+
+def test_github_token_is_not_exported(client, boards, tmp_path):
+    client.put("/api/github/token", json={"token": "ghp_good"})
+    content = client.get("/api/export.sqlite").content
+    path = tmp_path / "export.db"
+    path.write_bytes(content)
+    conn = sqlite3.connect(path)
+    assert conn.execute("SELECT github_token FROM users").fetchone()[0] is None
+    conn.close()
+
+
 def test_old_tables_get_color_columns(tmp_path):
     path = str(tmp_path / "old.db")
     conn = timelog.init_db(path)
@@ -1325,7 +1529,7 @@ def test_single_user_database_moves_to_first_user(tmp_path, monkeypatch, github)
     conn = timelog.init_db(str(path))
     assert [tuple(r) for r in conn.execute("SELECT id, email, github_id FROM users")] == [(1, timelog.FIRST_USER_EMAIL, None)]
     assert timelog.read_preferences(conn, 1).currency == "SEK"
-    assert [tuple(r) for r in conn.execute("SELECT * FROM customers")] == [(1, 1, "Acme", 0, 120.0, None)]
+    assert [tuple(r) for r in conn.execute("SELECT * FROM customers")] == [(1, 1, "Acme", 0, 120.0, None, None, None, None, None, None)]
     assert [tuple(r) for r in conn.execute("SELECT id, user_id, state FROM entries ORDER BY id")] == [
         (4, 1, "stopped"), (5, 1, "running"),
     ]

@@ -26,7 +26,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.sessions import SessionMiddleware
 
@@ -49,8 +49,16 @@ CREATE TABLE IF NOT EXISTS projects (
     archived INTEGER NOT NULL DEFAULT 0,
     -- A label color like #1e88e5; NULL means none (shown white).
     color TEXT CHECK (color IS NULL OR color GLOB '#[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]'),
+    -- The GitHub project board item this project was made from (see sync_github_items), and
+    -- whether that item is closed: kept off new timers but, unlike archived, still in reports.
+    github_item TEXT,
+    github_closed INTEGER NOT NULL DEFAULT 0,
+    -- The item's Status on the board as last read, e.g. "In progress"; NULL for none.
+    github_status TEXT,
     UNIQUE (customer_id, name)
 );
+CREATE UNIQUE INDEX IF NOT EXISTS projects_github_item ON projects (customer_id, github_item)
+    WHERE github_item IS NOT NULL;
 {entries}
 -- Each user can have only one entry running or paused at a time.
 CREATE UNIQUE INDEX IF NOT EXISTS one_active_entry_per_user ON entries (user_id)
@@ -83,7 +91,9 @@ CREATE TABLE IF NOT EXISTS users (
     -- Stored in sessions; raising it logs the user out everywhere.
     session_epoch INTEGER NOT NULL DEFAULT 0,
     -- SHA-256 of the user's API key (the key itself is shown once and never stored).
-    api_key_hash TEXT
+    api_key_hash TEXT,
+    -- A GitHub token for reading linked project boards; never returned or exported.
+    github_token TEXT
 )
 """
 
@@ -97,6 +107,16 @@ CREATE TABLE IF NOT EXISTS {name} (
     hourly_rate REAL CHECK (hourly_rate IS NULL OR hourly_rate >= 0),
     -- A label color like #1e88e5; NULL means none (shown white).
     color TEXT CHECK (color IS NULL OR color GLOB '#[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]'),
+    -- A linked GitHub project board, e.g. https://github.com/orgs/acme/projects/3, whose
+    -- issues become this customer's projects; and when it was last synced (Unix seconds).
+    github_project TEXT,
+    github_synced_at INTEGER,
+    -- The board's Status options as last read (a JSON list), and the ones whose items become
+    -- projects (a JSON list, "" for items without a status); NULL means every item.
+    github_status_options TEXT,
+    github_statuses TEXT,
+    -- The board's color for each Status option (a JSON object, name to GitHub's color name).
+    github_status_colors TEXT,
     UNIQUE (user_id, name)
 );
 """
@@ -197,6 +217,37 @@ class ProjectCreate(Body):
     customer_id: int
 
 
+def github_project_url(value):
+    """Accepts a board's address, also a view of it, and keeps only the board's part."""
+    found = GITHUB_PROJECT_PATTERN.fullmatch(value)
+    if not found:
+        raise ValueError(
+            "Give the project board's address, like https://github.com/orgs/your-org/projects/1."
+        )
+    kind, login, number = found.groups()
+    return f"https://github.com/{kind}/{login}/projects/{number}"
+
+
+GITHUB_PROJECT_PATTERN = re.compile(
+    r"(?:https?://)?(?:www\.)?github\.com/(orgs|users)/([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)"
+    r"/projects/(\d+)(?:[/?#].*)?"
+)
+GitHubProjectUrl = Annotated[
+    str, StringConstraints(strip_whitespace=True, max_length=500), AfterValidator(github_project_url)
+]
+
+
+class GitHubToken(Body):
+    token: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
+
+
+class GitHubSync(Body):
+    # One customer, or every linked customer of the user.
+    customer_id: int | None = None
+    # Without force, a board synced in the last GITHUB_SYNC_INTERVAL seconds is skipped.
+    force: bool = False
+
+
 class ItemUpdate(Body):
     name: Name | None = None
     archived: bool | None = None
@@ -206,6 +257,11 @@ class ItemUpdate(Body):
     color: Color | None = None
     # Projects only: sets the billable flag of all the project's logged entries.
     all_billable: bool | None = None
+    # Customers only: a GitHub project board whose issues become projects; null unlinks.
+    github_project: GitHubProjectUrl | None = None
+    # Customers only: the board's Status values whose items become projects ("" for items
+    # without a status); null or an empty list means every item.
+    github_statuses: Annotated[list[Annotated[str, StringConstraints(max_length=200)]], Field(max_length=100)] | None = None
 
 
 class TimerStart(Body):
@@ -302,6 +358,7 @@ def init_db(path):
     add_entry_source_column(conn)
     add_user_api_key_column(conn)
     add_color_columns(conn)
+    add_github_columns(conn)
     conn.executescript(SCHEMA)
     conn.execute(
         "INSERT OR IGNORE INTO settings (key, value) VALUES ('secret_key', ?)",
@@ -367,6 +424,23 @@ def add_color_columns(conn):
                 f"ALTER TABLE {table} ADD COLUMN color TEXT CHECK (color IS NULL OR color GLOB "
                 "'#[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]')"
             )
+
+
+def add_github_columns(conn):
+    for table, column, kind in (
+        ("users", "github_token", "TEXT"),
+        ("customers", "github_project", "TEXT"),
+        ("customers", "github_synced_at", "INTEGER"),
+        ("customers", "github_status_options", "TEXT"),
+        ("customers", "github_statuses", "TEXT"),
+        ("customers", "github_status_colors", "TEXT"),
+        ("projects", "github_item", "TEXT"),
+        ("projects", "github_closed", "INTEGER NOT NULL DEFAULT 0"),
+        ("projects", "github_status", "TEXT"),
+    ):
+        columns = table_columns(conn, table)
+        if columns and column not in columns:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
 
 
 def add_customer_rate_column(conn):
@@ -454,15 +528,20 @@ def export_user_database(source_path, user_id, destination):
         )
         conn.execute(
             """
-            INSERT INTO export.customers (id, user_id, name, archived, hourly_rate, color)
-            SELECT id, user_id, name, archived, hourly_rate, color FROM customers WHERE user_id = ?
+            INSERT INTO export.customers (id, user_id, name, archived, hourly_rate, color, github_project,
+                                          github_status_options, github_statuses, github_status_colors)
+            SELECT id, user_id, name, archived, hourly_rate, color, github_project,
+                   github_status_options, github_statuses, github_status_colors
+            FROM customers WHERE user_id = ?
             """,
             (user_id,),
         )
         conn.execute(
             """
-            INSERT INTO export.projects (id, customer_id, name, archived, color)
-            SELECT p.id, p.customer_id, p.name, p.archived, p.color
+            INSERT INTO export.projects (id, customer_id, name, archived, color, github_item, github_closed,
+                                         github_status)
+            SELECT p.id, p.customer_id, p.name, p.archived, p.color, p.github_item, p.github_closed,
+                   p.github_status
             FROM projects p JOIN customers c ON c.id = p.customer_id WHERE c.user_id = ?
             """,
             (user_id,),
@@ -782,6 +861,176 @@ def github_request(url, token=None, data=None):
         return json.load(response)
 
 
+class GitHubError(Exception):
+    """A GitHub request for a project board failed; the message is for the user."""
+
+
+GITHUB_GRAPHQL_URL = f"{GITHUB_API}/graphql"
+# How often opening the Timer page re-reads a linked board, in seconds.
+GITHUB_SYNC_INTERVAL = 300
+
+GITHUB_PROJECT_QUERY = """
+query($login: String!, $number: Int!, $after: String) {
+  owner: %s(login: $login) {
+    projectV2(number: $number) {
+      title
+      statusField: field(name: "Status") { ... on ProjectV2SingleSelectField { options { name color } } }
+      items(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id
+          isArchived
+          status: fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
+          content {
+            __typename
+            ... on Issue { number title state repository { nameWithOwner } }
+            ... on DraftIssue { title }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+
+def github_graphql(token, query, variables=None):
+    """One query to GitHub's GraphQL API with the user's token, returning its data."""
+    request = urllib.request.Request(
+        GITHUB_GRAPHQL_URL,
+        data=json.dumps({"query": query, "variables": variables or {}}).encode(),
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "Timelog",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            answer = json.load(response)
+    except urllib.error.HTTPError as err:
+        if err.code == 401:
+            raise GitHubError("GitHub did not accept the token. Make a new one in Settings → GitHub.") from None
+        raise GitHubError(f"GitHub answered with an error ({err.code}). Try again later.") from None
+    except (urllib.error.URLError, OSError, ValueError):
+        raise GitHubError("Could not reach GitHub. Try again later.") from None
+    if answer.get("errors"):
+        raise GitHubError(f"GitHub: {answer['errors'][0].get('message', 'the request failed')}")
+    return answer.get("data") or {}
+
+
+def github_login(token):
+    """The account a token belongs to; raises GitHubError if GitHub does not accept it."""
+    return github_graphql(token, "query { viewer { login } }")["viewer"]["login"]
+
+
+def fetch_github_items(token, board_url):
+    """A project board's Status options (a dict of name to GitHub's color name, like "GREEN",
+    in board order), and its issues and draft issues as dicts of item id,
+    project name, whether it is still open, the issue's repository (None for drafts) and its
+    status ("" for none). Pull requests are left out."""
+    kind, login, number = GITHUB_PROJECT_PATTERN.fullmatch(board_url).groups()
+    query = GITHUB_PROJECT_QUERY % ("organization" if kind == "orgs" else "user")
+    items, after = [], None
+    while True:
+        data = github_graphql(token, query, {"login": login, "number": int(number), "after": after})
+        board = (data.get("owner") or {}).get("projectV2")
+        if not board:
+            raise GitHubError(f"GitHub did not find the board {board_url}, or the token cannot read it.")
+        options = {
+            option["name"]: option.get("color") or "GRAY"
+            for option in (board.get("statusField") or {}).get("options", [])
+        }
+        page = board["items"]
+        for node in page["nodes"]:
+            content = node.get("content") or {}
+            status = (node.get("status") or {}).get("name") or ""
+            if content.get("__typename") == "Issue":
+                items.append({
+                    "id": node["id"],
+                    "name": f"#{content['number']} {content['title']}",
+                    "open": content["state"] == "OPEN" and not node["isArchived"],
+                    "repo": content["repository"]["nameWithOwner"],
+                    "status": status,
+                })
+            elif content.get("__typename") == "DraftIssue":
+                items.append({
+                    "id": node["id"], "name": content["title"], "open": not node["isArchived"], "repo": None,
+                    "status": status,
+                })
+        if not page["pageInfo"]["hasNextPage"]:
+            return options, items
+        after = page["pageInfo"]["endCursor"]
+
+
+def sync_github_items(conn, customer_id, items):
+    """Makes the customer's projects follow its board: a project for each item, renamed with
+    it, marked closed (github_closed) when the issue is closed, its status is filtered out or it
+    leaves the board, and open again when it comes back. Closed projects are left off new timers
+    but stay in reports; archiving stays the user's choice. The customer's other projects are
+    left alone. Returns counts of what changed."""
+    counts = {"added": 0, "renamed": 0, "closed": 0, "reopened": 0, "moved": 0}
+    existing = {
+        row["github_item"]: row
+        for row in conn.execute(
+            """
+            SELECT id, name, github_closed, github_item, github_status FROM projects
+            WHERE customer_id = ? AND github_item IS NOT NULL
+            """,
+            (customer_id,),
+        )
+    }
+
+    def free_name(name, repo, project_id):
+        # Project names are unique per customer; a clash gets the repository, then a number.
+        name = " ".join(name.split())[:200] or "(untitled)"
+        candidates = [name] + ([f"{name} ({repo})"[:200]] if repo else []) + [f"{name} ({n})"[:200] for n in range(2, 100)]
+        for candidate in candidates:
+            taken = conn.execute(
+                "SELECT id FROM projects WHERE customer_id = ? AND name = ? AND id IS NOT ?",
+                (customer_id, candidate, project_id),
+            ).fetchone()
+            if not taken:
+                return candidate
+        raise GitHubError(f"Too many projects named {name!r}.")
+
+    seen = set()
+    for item in items:
+        seen.add(item["id"])
+        row = existing.get(item["id"])
+        closed = 0 if item["open"] else 1
+        if row is None:
+            if closed:
+                continue  # Closed issues nobody logged time on are not worth a project.
+            conn.execute(
+                "INSERT INTO projects (customer_id, name, github_item, github_status) VALUES (?, ?, ?, ?)",
+                (customer_id, free_name(item["name"], item["repo"], None), item["id"], item.get("status") or None),
+            )
+            counts["added"] += 1
+            continue
+        wanted = " ".join(item["name"].split())[:200]
+        if row["name"] != wanted and not row["name"].startswith(f"{wanted} ("):
+            conn.execute(
+                "UPDATE projects SET name = ? WHERE id = ?", (free_name(item["name"], item["repo"], row["id"]), row["id"])
+            )
+            counts["renamed"] += 1
+        # "moved" counts a new Status on the board; the project keeps its last one if it leaves.
+        if row["github_status"] != (item.get("status") or None):
+            conn.execute(
+                "UPDATE projects SET github_status = ? WHERE id = ?", (item.get("status") or None, row["id"])
+            )
+            counts["moved"] += 1
+        if row["github_closed"] != closed:
+            conn.execute("UPDATE projects SET github_closed = ? WHERE id = ?", (closed, row["id"]))
+            counts["closed" if closed else "reopened"] += 1
+    for item_id, row in existing.items():
+        if item_id not in seen and not row["github_closed"]:
+            conn.execute("UPDATE projects SET github_closed = 1 WHERE id = ?", (row["id"],))
+            counts["closed"] += 1
+    return counts
+
+
 def github_identity(client_id, client_secret, code, redirect_uri):
     """Exchanges a callback code for the GitHub account's id and verified email addresses."""
     token = github_request(
@@ -1044,17 +1293,18 @@ def create_app(db_path=None):
         with reading() as conn:
             return {
                 # has_time: logged time blocks deleting, so the page offers archiving instead.
-                "customers": rows(
+                "customers": decode_github_lists(rows(
                     conn.execute(
                         """
-                        SELECT c.id, c.name, c.archived, c.hourly_rate, c.color,
+                        SELECT c.id, c.name, c.archived, c.hourly_rate, c.color, c.github_project,
+                               c.github_status_options, c.github_statuses, c.github_status_colors,
                                EXISTS (SELECT 1 FROM projects p JOIN entries e ON e.project_id = p.id
                                        WHERE p.customer_id = c.id) AS has_time
                         FROM customers c WHERE c.user_id = ? ORDER BY c.name
                         """,
                         (uid,),
                     )
-                ),
+                )),
                 "projects": rows(
                     conn.execute(
                         """
@@ -1090,6 +1340,8 @@ def create_app(db_path=None):
         def update_item(item_id: int, body: ItemUpdate, uid: UserId):
             if "hourly_rate" in body.model_fields_set and kind != "customers":
                 raise ApiError("Only customers have an hourly rate.")
+            if {"github_project", "github_statuses"} & body.model_fields_set and kind != "customers":
+                raise ApiError("Only customers can be linked to a GitHub project board.")
             if body.all_billable is not None and kind != "projects":
                 raise ApiError("Only a project's entries can be made billable or non-billable at once.")
             with writing() as conn:
@@ -1100,9 +1352,36 @@ def create_app(db_path=None):
                     )
                 if "color" in body.model_fields_set:
                     conn.execute(f"UPDATE {kind} SET color = ? WHERE id = ?", (body.color, item_id))
+                if "github_project" in body.model_fields_set:
+                    before = conn.execute(
+                        "SELECT github_project FROM customers WHERE id = ?", (item_id,)
+                    ).fetchone()[0]
+                    if body.github_project != before:
+                        conn.execute(
+                            """
+                            UPDATE customers SET github_project = ?, github_synced_at = NULL,
+                                github_status_options = NULL, github_statuses = NULL, github_status_colors = NULL
+                            WHERE id = ?
+                            """,
+                            (body.github_project, item_id),
+                        )
+                        # Projects from the old board stay, as ordinary (open) projects.
+                        conn.execute(
+                            """
+                            UPDATE projects SET github_item = NULL, github_closed = 0, github_status = NULL
+                            WHERE customer_id = ?
+                            """,
+                            (item_id,),
+                        )
                 if body.all_billable is not None:
                     conn.execute(
                         "UPDATE entries SET billable = ? WHERE project_id = ?", (int(body.all_billable), item_id)
+                    )
+                if "github_statuses" in body.model_fields_set:
+                    statuses = sorted(set(body.github_statuses or [])) or None
+                    conn.execute(
+                        "UPDATE customers SET github_statuses = ?, github_synced_at = NULL WHERE id = ?",
+                        (json.dumps(statuses) if statuses else None, item_id),
                     )
                 if body.name is not None:
                     conn.execute(f"UPDATE {kind} SET name = ? WHERE id = ?", (body.name, item_id))
@@ -1128,6 +1407,88 @@ def create_app(db_path=None):
 
     for kind in ("customers", "projects"):
         register_item_routes(kind)
+
+    # --- GitHub project boards ---
+
+    @app.get("/api/github", tags=["github"])
+    def github_status(uid: UserId):
+        """Whether the user has a GitHub token (the token itself is never returned)."""
+        with reading() as conn:
+            row = conn.execute("SELECT github_token FROM users WHERE id = ?", (uid,)).fetchone()
+        return {"connected": bool(row["github_token"])}
+
+    @app.put("/api/github/token", tags=["github"])
+    def set_github_token(body: GitHubToken, uid: UserId):
+        """Checks the token with GitHub, then stores it for reading the user's linked boards."""
+        try:
+            login = github_login(body.token)
+        except GitHubError as err:
+            raise ApiError(str(err), 400) from None
+        with writing() as conn:
+            conn.execute("UPDATE users SET github_token = ? WHERE id = ?", (body.token, uid))
+        return {"connected": True, "login": login}
+
+    @app.delete("/api/github/token", status_code=204, tags=["github"])
+    def remove_github_token(uid: UserId):
+        with writing() as conn:
+            conn.execute("UPDATE users SET github_token = NULL WHERE id = ?", (uid,))
+
+    @app.post("/api/github/sync", tags=["github"])
+    def sync_github(body: GitHubSync, uid: UserId):
+        """Brings the projects of the user's linked customers up to date with their boards.
+        GitHub is read before the database is locked, so a slow GitHub blocks nobody."""
+        with reading() as conn:
+            token = conn.execute("SELECT github_token FROM users WHERE id = ?", (uid,)).fetchone()[0]
+            if body.customer_id is not None:
+                require_row(conn, "customers", body.customer_id, uid)
+            customers = conn.execute(
+                """
+                SELECT id, name, github_project, github_synced_at, github_statuses FROM customers
+                WHERE user_id = ? AND github_project IS NOT NULL AND NOT archived AND (? IS NULL OR id = ?)
+                """,
+                (uid, body.customer_id, body.customer_id),
+            ).fetchall()
+        now = now_ts()
+        due = [
+            c for c in customers
+            if body.force or c["github_synced_at"] is None or now - c["github_synced_at"] >= GITHUB_SYNC_INTERVAL
+        ]
+        if due and not token:
+            raise ApiError("Add a GitHub token in Settings → GitHub to read project boards.")
+        synced, errors, board_changed = [], [], False
+        for customer in due:
+            try:
+                options, items = fetch_github_items(token, customer["github_project"])
+            except GitHubError as err:
+                errors.append({"customer_id": customer["id"], "customer": customer["name"], "error": str(err)})
+                options = items = None
+            with writing() as conn:
+                still = conn.execute(
+                    "SELECT github_project, github_statuses, github_status_colors FROM customers WHERE id = ?",
+                    (customer["id"],),
+                ).fetchone()
+                # Unlinked, relinked or refiltered while GitHub was being read: leave it for the next sync.
+                if not still or tuple(still)[:2] != (customer["github_project"], customer["github_statuses"]):
+                    continue
+                # A failed read also counts, so a broken link is not retried on every page load.
+                conn.execute("UPDATE customers SET github_synced_at = ? WHERE id = ?", (now, customer["id"]))
+                if items is not None:
+                    conn.execute(
+                        "UPDATE customers SET github_status_options = ?, github_status_colors = ? WHERE id = ?",
+                        (json.dumps(list(options)), json.dumps(options), customer["id"]),
+                    )
+                    # New or recolored Status options also need the page to reload its tree.
+                    board_changed = board_changed or json.dumps(options) != still["github_status_colors"]
+                    # Items outside the chosen statuses count as closed.
+                    wanted = json.loads(customer["github_statuses"]) if customer["github_statuses"] else None
+                    if wanted is not None:
+                        items = [{**item, "open": item["open"] and item["status"] in wanted} for item in items]
+                    counts = sync_github_items(conn, customer["id"], items)
+                    synced.append({"customer_id": customer["id"], "customer": customer["name"], **counts})
+        changed = board_changed or any(
+            any(v for k, v in c.items() if k not in ("customer_id", "customer")) for c in synced
+        )
+        return {"synced": synced, "errors": errors, "changed": changed}
 
     # --- Timer ---
 
@@ -1255,7 +1616,7 @@ def create_app(db_path=None):
                 JOIN segments s ON s.entry_id = e.id
                 JOIN projects p ON p.id = e.project_id
                 JOIN customers c ON c.id = p.customer_id
-                WHERE e.user_id = ? AND p.archived = 0 AND c.archived = 0
+                WHERE e.user_id = ? AND p.archived = 0 AND p.github_closed = 0 AND c.archived = 0
                 GROUP BY e.description, e.project_id
                 ORDER BY last_used DESC
                 LIMIT ?
@@ -1484,7 +1845,17 @@ def now_ts():
 def fetch_item(conn, kind, item_id):
     item = dict(conn.execute(f"SELECT * FROM {kind} WHERE id = ?", (item_id,)).fetchone())
     item.pop("user_id", None)
-    return item
+    item.pop("github_synced_at", None)
+    return decode_github_lists([item])[0]
+
+
+def decode_github_lists(customers):
+    """Customers' stored JSON lists of board statuses, as lists (or None)."""
+    for customer in customers:
+        for key in ("github_status_options", "github_statuses", "github_status_colors"):
+            if customer.get(key) is not None:
+                customer[key] = json.loads(customer[key])
+    return customers
 
 
 def fetch_entry(conn, entry_id):
