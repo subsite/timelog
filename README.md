@@ -91,6 +91,23 @@ It imports the entries of the key's user in their active Clockify workspace. Cli
 
 Clockify's free plan allows 30 API requests an hour; one import uses about five.
 
+## GitHub project boards
+
+A customer can follow a GitHub project board (Projects, the newer kind), also a private board in an organization: each open issue on the board becomes a project under that customer, named like `#123 Fix login redirect`. Timelog only reads from GitHub; it never changes or adds anything there.
+
+1. Under **Settings → GitHub**, save a GitHub token. For a private board in an organization, use either a [classic token](https://github.com/settings/tokens) with the `read:project` and `repo` scopes (authorize it for the organization if it uses SAML sign-in), or a [fine-grained token](https://github.com/settings/personal-access-tokens/new) owned by the organization with read access to Projects and to the repositories' Issues. Timelog checks the token with GitHub before saving it.
+2. Under **Manage → Edit** on the customer, paste the board's address, for example `https://github.com/orgs/your-org/projects/3`, and save. The board is read at once.
+3. Optionally, open **Edit** again and untick the board statuses whose items you don't want as projects (for example "Done"). The statuses appear after the first sync.
+
+After that the board is re-read when you open a page, at most every five minutes, or at once with **Sync with GitHub** in Manage.
+
+- Draft issues become projects under their title; pull requests are left out. An issue renamed on GitHub is renamed in Timelog.
+- When an issue is closed, moves to an unticked status or leaves the board, its project is marked **closed**: it is no longer offered for new timers, but it is not archived, so its time stays in reports. It is offered again if the issue comes back. Archiving is still yours to do, for example after invoicing.
+- Manage shows each project's board status as a pill in the board's color; closed projects are listed with **Show archived and closed**.
+- Projects you made yourself under the same customer are left alone. Clearing the board's address unlinks the customer and keeps its projects as ordinary ones.
+
+The token is stored on the server as plain text, because the server reads the boards on its own. It is never shown again and is not part of the data download, so save it again after moving to another server. A read-only token limited to the organization keeps the risk small.
+
 ## Run locally
 
 ```sh
@@ -183,9 +200,13 @@ Then choose **Settings** in the extension's menu (or open it in the Extensions a
 
 ## Settings in the app
 
-Under **Settings**: theme (system, day, night), date format (ISO text with a calendar button, or the browser's locale), billing rounding, currency (EUR by default) and a default hourly rate. A customer's own rate is set under **Manage → Edit**. The currency is only a display label: amounts are plain numbers, and CSV exports have no currency.
+Under **Settings**: theme (system, day, night), date format (ISO text with a calendar button, or the browser's locale), billing rounding, currency (EUR by default) and a default hourly rate. A customer's own rate is set under **Manage → Edit**, and so are rate changes (see below). The currency is only a display label: amounts are plain numbers, and CSV exports have no currency.
 
 Billing rounding rounds billable time up to the next started step (for example 30 minutes), per entry, per day's work on one project and description, or per project (its whole time in the report's date range). Rounding is done within each row of a report, so every row bills whole steps: grouped by month, a project is rounded once per month, and the total is the sum of the rows. It changes billable hours and amounts in reports and CSV exports, never the tracked time.
+
+### Rate changes
+
+To raise a customer's rate from a date, add it under **Manage → Edit → Rate changes**: the date it starts and the new rate. It can be entered ahead of time. Reports price each period by the rate of the day it was logged, so a report of an earlier period shows the old rate whenever it is made, and a report across the change uses both. The customer's hourly rate (or the default rate, if that is empty) applies before the first change. A period that runs past midnight is priced by its start day, and with billing rounding, time is rounded separately on each side of a change.
 
 ## How time is counted
 
