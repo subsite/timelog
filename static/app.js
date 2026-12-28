@@ -1957,19 +1957,33 @@ document.addEventListener("visibilitychange", () => {
 
 // Live updates: the server sends the timer whenever it changes, for example when it is
 // started on another device or by a script. EventSource reconnects by itself.
+// Applies a timer state from the stream or a check, and redraws the Timer page if it changed.
+function syncTimer(data) {
+  const before = JSON.stringify(S.active);
+  applyTimer(data);
+  if (JSON.stringify(S.active) === before) return;
+  // Leave an open dialog alone; the page catches up when it is next shown.
+  if (S.route !== "timer" || document.querySelector("dialog[open]")) return;
+  renderTimerCard();
+  guard(loadEntries)();
+}
+
 function listenForTimer() {
   if (!window.EventSource) return;
   const source = new EventSource("/api/timer/stream");
-  source.addEventListener("timer", (event) => {
-    const before = JSON.stringify(S.active);
-    applyTimer(JSON.parse(event.data));
-    if (JSON.stringify(S.active) === before) return;
-    // Leave an open dialog alone; the page catches up when it is next shown.
-    if (S.route !== "timer" || document.querySelector("dialog[open]")) return;
-    renderTimerCard();
-    guard(loadEntries)();
+  source.addEventListener("timer", (event) => syncTimer(JSON.parse(event.data)));
+  // EventSource retries by itself, except after some failures that close it for good.
+  source.addEventListener("error", () => {
+    if (source.readyState === EventSource.CLOSED) setTimeout(listenForTimer, 10000);
   });
 }
+
+// The stream can go quiet without an error (after sleep, or a dropped connection), and a tab in
+// the background never gets the visibilitychange check, so its title would keep counting after
+// the timer was paused or stopped elsewhere. While a timer is on, check now and then.
+setInterval(() => {
+  if (S.active) api("/api/timer").then(syncTimer, () => {});
+}, 30000);
 
 window.addEventListener("hashchange", navigate);
 guard(async () => {
