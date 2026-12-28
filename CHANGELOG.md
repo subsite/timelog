@@ -2,6 +2,11 @@
 
 Timelog is versioned by release date (`YYYY.MM.DD`, with `.2`, `.3`… for further releases on the same day). Every production deploy with `./deploy.sh` is a release: it adds a section here listing the commits since the previous release, and tags it `v<version>`.
 
+## 2026.12.28.2 (2026-12-28)
+
+- GNOME extension: supports GNOME 51
+- GitHub project boards: a customer's projects can follow a board's issues, with a status filter and status pills in Manage
+
 ## 2026.12.28 (2026-12-28)
 
 - Timer: the tab title and top bar catch up within 30 seconds when a pause or stop elsewhere was missed
