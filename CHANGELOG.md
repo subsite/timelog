@@ -2,6 +2,11 @@
 
 Timelog is versioned by release date (`YYYY.MM.DD`, with `.2`, `.3`… for further releases on the same day). Every production deploy with `./deploy.sh` is a release: it adds a section here listing the commits since the previous release, and tags it `v<version>`.
 
+## 2026.12.28.4 (2026-12-28)
+
+- README: GitHub project boards and rate changes
+- Timer page: the GitHub board status as a pill beside the project
+
 ## 2026.12.28.3 (2026-12-28)
 
 - Customers: rate changes from a date, so a raise never reprices time logged before it
