@@ -260,7 +260,14 @@ function colorTag(name, color, archived = false) {
 function pathTags(projectId) {
   const { project, customer } = projectPath(projectId);
   if (!project) return h("span", { class: "path-tags" }, "Unknown project");
-  return h("span", { class: "path-tags", title: pathLabel(projectId) }, colorTag(customer.name, customer.color), colorTag(project.name, project.color));
+  return h(
+    "span",
+    { class: "path-tags", title: pathLabel(projectId) },
+    colorTag(customer.name, customer.color),
+    colorTag(project.name, project.color),
+    // A project from a GitHub board also shows its status there, in the board's color.
+    project.github_status ? h("span", { class: `pill ${statusColor(project)}`, title: "Status on the GitHub board" }, project.github_status) : null
+  );
 }
 
 // Color swatches plus a custom picker; `value` is "#rrggbb" or null for none.

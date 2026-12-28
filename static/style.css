@@ -396,7 +396,7 @@ body.non-production { border-top: 4px solid #c62828; }
 .version-current { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; color: var(--accent); border: 1px solid currentColor; border-radius: 999px; padding: 0 6px; }
 
 /* Customer and project labels: white unless a color is set (see colorTag()). */
-.path-tags { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+.path-tags { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .tag {
   display: inline-block;
   padding: 0 7px;
