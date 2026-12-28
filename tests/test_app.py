@@ -1131,6 +1131,67 @@ def test_customer_rate_overrides_default(client):
     assert report(client)["total"]["amount"] == 160
 
 
+def test_customer_rate_changes_from_a_date(client, other, tmp_path):
+    project_id = add_project(client)
+    customer_id = client.get("/api/tree").json()["customers"][0]["id"]
+    add_entry(client, project_id, (ts(2026, 12, 30, 9), ts(2026, 12, 30, 11)))   # 2 h in December
+    add_entry(client, project_id, (ts(2026, 12, 31, 23), ts(2027, 1, 1, 1)))     # counts on 31 Dec
+    add_entry(client, project_id, (ts(2027, 1, 1, 9), ts(2027, 1, 1, 10)))       # 1 h on 1 Jan
+    add_entry(client, project_id, (ts(2027, 2, 1, 9), ts(2027, 2, 1, 10)))       # 1 h in February
+    client.patch(f"/api/customers/{customer_id}", json={"hourly_rate": 100})
+
+    def amount(**params):
+        query = {"from": "2026-12-01", "to": "2027-02-28", "tz": "Europe/Helsinki", **params}
+        return client.get("/api/report", params=query).json()["total"]["amount"]
+
+    assert amount() == 600
+    changed = client.patch(f"/api/customers/{customer_id}", json={"rates": [
+        {"valid_from": "2027-02-01", "hourly_rate": 150}, {"valid_from": "2027-01-01", "hourly_rate": 120},
+    ]}).json()
+    assert changed["hourly_rate"] == 100
+    assert changed["rates"] == [
+        {"valid_from": "2027-01-01", "hourly_rate": 120}, {"valid_from": "2027-02-01", "hourly_rate": 150},
+    ]
+    assert client.get("/api/tree").json()["customers"][0]["rates"] == changed["rates"]
+    # 4 h at 100, 1 h at 120, 1 h at 150; December alone is never repriced.
+    assert amount() == 670
+    assert amount(to="2026-12-31") == 400
+    rows = read_csv(client.get("/api/report.csv", params={
+        "mode": "summary", "group": "customer", "from": "2026-12-01", "to": "2027-02-28", "tz": "Europe/Helsinki",
+    }))
+    assert rows[-1][-1] == "670.00"
+
+    # Rounding per project over the report: each rate's part is rounded on its own.
+    add_entry(client, project_id, (ts(2027, 1, 2, 9), ts(2027, 1, 2, 9, 10)))    # 10 min at 120
+    set_prefs(client, round_minutes=60, round_scope="project")
+    # December 4 h; January 1 h 10 min -> 2 h at 120; February 1 h at 150.
+    assert amount() == 400 + 240 + 150
+    set_prefs(client, round_minutes=0)
+
+    bad = [
+        [{"valid_from": "2027-13-01", "hourly_rate": 1}], [{"valid_from": "1 Jan", "hourly_rate": 1}],
+        [{"valid_from": "2027-01-01", "hourly_rate": -1}],
+        [{"valid_from": "2027-01-01", "hourly_rate": 1}, {"valid_from": "2027-01-01", "hourly_rate": 2}],
+    ]
+    for rates in bad:
+        assert client.patch(f"/api/customers/{customer_id}", json={"rates": rates}).status_code == 400
+    assert client.patch(f"/api/projects/{project_id}", json={"rates": []}).status_code == 400
+    assert other.patch(f"/api/customers/{customer_id}", json={"rates": []}).status_code == 400
+    assert len(client.get("/api/tree").json()["customers"][0]["rates"]) == 2
+
+    path = tmp_path / "export.db"
+    path.write_bytes(client.get("/api/export.sqlite").content)
+    conn = sqlite3.connect(path)
+    assert conn.execute("SELECT valid_from, hourly_rate FROM customer_rates ORDER BY 1").fetchall() == [
+        ("2027-01-01", 120.0), ("2027-02-01", 150.0),
+    ]
+    conn.close()
+
+    # An empty list removes the changes.
+    client.patch(f"/api/customers/{customer_id}", json={"rates": []})
+    assert amount() == 616.67
+
+
 def test_hourly_rate_is_validated_and_customers_only(client):
     project_id = add_project(client)
     customer_id = client.get("/api/tree").json()["customers"][0]["id"]

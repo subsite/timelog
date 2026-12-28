@@ -59,6 +59,14 @@ CREATE TABLE IF NOT EXISTS projects (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS projects_github_item ON projects (customer_id, github_item)
     WHERE github_item IS NOT NULL;
+-- A customer's hourly rate from a day on (YYYY-MM-DD, in the report's time zone); before the
+-- first of these, customers.hourly_rate applies.
+CREATE TABLE IF NOT EXISTS customer_rates (
+    customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+    valid_from TEXT NOT NULL CHECK (valid_from GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'),
+    hourly_rate REAL NOT NULL CHECK (hourly_rate >= 0),
+    PRIMARY KEY (customer_id, valid_from)
+);
 {entries}
 -- Each user can have only one entry running or paused at a time.
 CREATE UNIQUE INDEX IF NOT EXISTS one_active_entry_per_user ON entries (user_id)
@@ -248,11 +256,25 @@ class GitHubSync(Body):
     force: bool = False
 
 
+def iso_day(value):
+    try:
+        return date.fromisoformat(value).isoformat()
+    except ValueError:
+        raise ValueError("Give the date as YYYY-MM-DD.") from None
+
+
+class DatedRate(Body):
+    valid_from: Annotated[str, StringConstraints(strip_whitespace=True, pattern=r"^\d{4}-\d{2}-\d{2}$"), AfterValidator(iso_day)]
+    hourly_rate: Rate
+
+
 class ItemUpdate(Body):
     name: Name | None = None
     archived: bool | None = None
     # Customers only; null goes back to the default rate.
     hourly_rate: Rate | None = None
+    # Customers only: replaces the customer's rate changes, each valid from its day on.
+    rates: Annotated[list[DatedRate], Field(max_length=200)] | None = None
     # Null removes the color.
     color: Color | None = None
     # Projects only: sets the billable flag of all the project's logged entries.
@@ -559,6 +581,14 @@ def export_user_database(source_path, user_id, destination):
             INSERT INTO export.segments (id, entry_id, start_ts, end_ts)
             SELECT s.id, s.entry_id, s.start_ts, s.end_ts
             FROM segments s JOIN entries e ON e.id = s.entry_id WHERE e.user_id = ?
+            """,
+            (user_id,),
+        )
+        conn.execute(
+            """
+            INSERT INTO export.customer_rates (customer_id, valid_from, hourly_rate)
+            SELECT r.customer_id, r.valid_from, r.hourly_rate
+            FROM customer_rates r JOIN customers c ON c.id = r.customer_id WHERE c.user_id = ?
             """,
             (user_id,),
         )
@@ -1293,7 +1323,7 @@ def create_app(db_path=None):
         with reading() as conn:
             return {
                 # has_time: logged time blocks deleting, so the page offers archiving instead.
-                "customers": decode_github_lists(rows(
+                "customers": with_rates(conn, decode_github_lists(rows(
                     conn.execute(
                         """
                         SELECT c.id, c.name, c.archived, c.hourly_rate, c.color, c.github_project,
@@ -1304,7 +1334,7 @@ def create_app(db_path=None):
                         """,
                         (uid,),
                     )
-                )),
+                ))),
                 "projects": rows(
                     conn.execute(
                         """
@@ -1338,8 +1368,10 @@ def create_app(db_path=None):
 
     def register_item_routes(kind):
         def update_item(item_id: int, body: ItemUpdate, uid: UserId):
-            if "hourly_rate" in body.model_fields_set and kind != "customers":
+            if {"hourly_rate", "rates"} & body.model_fields_set and kind != "customers":
                 raise ApiError("Only customers have an hourly rate.")
+            if body.rates and len({rate.valid_from for rate in body.rates}) != len(body.rates):
+                raise ApiError("Two rate changes have the same date.")
             if {"github_project", "github_statuses"} & body.model_fields_set and kind != "customers":
                 raise ApiError("Only customers can be linked to a GitHub project board.")
             if body.all_billable is not None and kind != "projects":
@@ -1349,6 +1381,12 @@ def create_app(db_path=None):
                 if "hourly_rate" in body.model_fields_set:
                     conn.execute(
                         "UPDATE customers SET hourly_rate = ? WHERE id = ?", (body.hourly_rate, item_id)
+                    )
+                if "rates" in body.model_fields_set:
+                    conn.execute("DELETE FROM customer_rates WHERE customer_id = ?", (item_id,))
+                    conn.executemany(
+                        "INSERT INTO customer_rates (customer_id, valid_from, hourly_rate) VALUES (?, ?, ?)",
+                        [(item_id, rate.valid_from, rate.hourly_rate) for rate in body.rates or []],
                     )
                 if "color" in body.model_fields_set:
                     conn.execute(f"UPDATE {kind} SET color = ? WHERE id = ?", (body.color, item_id))
@@ -1846,7 +1884,31 @@ def fetch_item(conn, kind, item_id):
     item = dict(conn.execute(f"SELECT * FROM {kind} WHERE id = ?", (item_id,)).fetchone())
     item.pop("user_id", None)
     item.pop("github_synced_at", None)
-    return decode_github_lists([item])[0]
+    decode_github_lists([item])
+    return with_rates(conn, [item])[0] if kind == "customers" else item
+
+
+def dated_rates(conn, customer_ids):
+    """Each customer's rate changes as (valid_from, hourly_rate) pairs, oldest first."""
+    found = {}
+    marks = ",".join("?" * len(customer_ids))
+    for row in conn.execute(
+        f"SELECT customer_id, valid_from, hourly_rate FROM customer_rates WHERE customer_id IN ({marks}) "
+        "ORDER BY valid_from",
+        list(customer_ids),
+    ):
+        found.setdefault(row["customer_id"], []).append((row["valid_from"], row["hourly_rate"]))
+    return found
+
+
+def with_rates(conn, customers):
+    """Adds each customer's rate changes as `rates`."""
+    found = dated_rates(conn, [customer["id"] for customer in customers])
+    for customer in customers:
+        customer["rates"] = [
+            {"valid_from": day, "hourly_rate": rate} for day, rate in found.get(customer["id"], [])
+        ]
+    return customers
 
 
 def decode_github_lists(customers):
@@ -2104,7 +2166,7 @@ def report_rows(conn, user_id, query, tz):
         where.append("e.description LIKE ? ESCAPE '\\'")
         params.append(f"%{escaped}%")
     clause = f"WHERE {' AND '.join(where)}"
-    return conn.execute(
+    found = conn.execute(
         f"""
         SELECT s.start_ts, s.end_ts, e.id AS entry_id, e.description, e.billable,
                p.id AS project_id, p.name AS project_name,
@@ -2118,6 +2180,21 @@ def report_rows(conn, user_id, query, tz):
         """,
         params,
     ).fetchall()
+    # A customer with rate changes: each segment gets the rate of the day it starts, the same
+    # day reports count it on.
+    changes = dated_rates(conn, {row["customer_id"] for row in found})
+    if not changes:
+        return found
+    priced = []
+    for row in found:
+        row = dict(row)
+        day = datetime.fromtimestamp(row["start_ts"], tz).date().isoformat()
+        for valid_from, rate in changes.get(row["customer_id"], []):
+            if valid_from > day:
+                break
+            row["customer_rate"] = rate
+        priced.append(row)
+    return priced
 
 
 def render_csv(found, mode, dialect, levels, tz, prefs):
@@ -2185,7 +2262,8 @@ def billable_amounts(found, prefs, levels, tz, now):
 
     A unit is an entry, one day's work on a project with one description, or a project's whole
     time in the report, and it is also split by the report's groups: a project grouped by month
-    is rounded once per month. So every group is a whole number of steps. A unit's rounding is
+    is rounded once per month. So every group is a whole number of steps. A unit is split where
+    the customer's rate changes too, so each part is rounded and priced at its own rate. A unit's rounding is
     added to its first row, so groups and totals add up to the rounded amounts."""
     amounts = [row_seconds(row, now) if row["billable"] else 0 for row in found]
     step = prefs.round_minutes * 60
@@ -2203,7 +2281,7 @@ def billable_amounts(found, prefs, levels, tz, now):
             day = datetime.fromtimestamp(row["start_ts"], tz).date()
             key = (day, row["project_id"], row["description"])
         groups = tuple(group_key(level, levels[:i], row, tz)[0] for i, level in enumerate(levels))
-        units.setdefault((key, groups), []).append(index)
+        units.setdefault((key, groups, row["customer_rate"]), []).append(index)
     for indexes in units.values():
         raw = sum(amounts[i] for i in indexes)
         amounts[indexes[0]] += -(-raw // step) * step - raw

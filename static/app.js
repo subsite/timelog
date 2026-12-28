@@ -99,7 +99,17 @@ const fmtMoney = (amount) => {
 };
 
 // Amounts are shown once any hourly rate has been set.
-const hasRates = () => S.prefs.default_rate > 0 || S.tree.customers.some((c) => c.hourly_rate !== null);
+const hasRates = () => S.prefs.default_rate > 0 || S.tree.customers.some((c) => c.hourly_rate !== null || c.rates?.length);
+
+// A customer's rate on a day (YYYY-MM-DD, today by default): the latest rate change that has
+// started, otherwise the customer's own rate, which may be null for the default.
+function rateOn(customer, day = dateKey(new Date())) {
+  let rate = customer.hourly_rate;
+  for (const change of customer.rates || []) {
+    if (change.valid_from <= day) rate = change.hourly_rate;
+  }
+  return rate;
+}
 // Dates and times are ISO 8601 with a 24-hour clock, unless Settings asks for the browser's locale.
 const useLocale = () => S.prefs.date_format === "locale";
 const fmtTime = (ts) => {
@@ -374,6 +384,35 @@ function editCustomer(customer) {
       placeholder: S.prefs.default_rate ? `Default: ${fmtMoney(S.prefs.default_rate)}` : "Default rate",
     });
     const color = colorField(customer.color);
+    // Rate changes: a new rate from a day on. Time logged before keeps the earlier rate.
+    const rateRows = h("div", { class: "rate-changes" });
+    const rateFields = [];
+    function addRateRow(change) {
+      const from = isoInput({ value: change ? change.valid_from : "", required: true, "aria-label": "From date" });
+      const amount = h("input", {
+        type: "number", min: "0", step: "0.01", inputMode: "decimal", required: true,
+        value: change ? String(change.hourly_rate) : "", "aria-label": `Hourly rate (${currency()})`, placeholder: "Rate",
+      });
+      const entry = { from, amount };
+      const row = h(
+        "div",
+        { class: "rate-change" },
+        h("span", { class: "field-label" }, "From"),
+        from.field,
+        amount,
+        h("button", {
+          type: "button", class: "small", title: "Remove this rate change", "aria-label": "Remove this rate change",
+          onclick: () => {
+            rateFields.splice(rateFields.indexOf(entry), 1);
+            row.remove();
+          },
+        }, "✕")
+      );
+      rateFields.push(entry);
+      rateRows.append(row);
+      return from;
+    }
+    (customer.rates || []).forEach(addRateRow);
     const board = h("input", {
       type: "url",
       value: customer.github_project || "",
@@ -406,7 +445,15 @@ function editCustomer(customer) {
         {
           onsubmit: (e) => {
             e.preventDefault();
+            const rates = rateFields
+              .map(({ from, amount }) => ({ valid_from: from.value.trim(), hourly_rate: Number(amount.value) }))
+              .sort((a, b) => a.valid_from.localeCompare(b.valid_from));
+            if (new Set(rates.map((r) => r.valid_from)).size !== rates.length) {
+              toast("Two rate changes have the same date.");
+              return;
+            }
             const changes = { name: name.value.trim(), hourly_rate: rate.value === "" ? null : Number(rate.value), color: color.value };
+            if (JSON.stringify(rates) !== JSON.stringify(customer.rates || [])) changes.rates = rates;
             const url = board.value.trim() || null;
             if (url !== (customer.github_project || null)) changes.github_project = url;
             else if (options) {
@@ -427,6 +474,18 @@ function editCustomer(customer) {
         h("div", { class: "field" }, h("span", { class: "field-label" }, "Color"), color.el),
         h("label", {}, `Hourly rate (${currency()})`, rate),
         h("p", { class: "hint" }, "Leave empty to use the default rate from Settings."),
+        h(
+          "div",
+          { class: "field" },
+          h("span", { class: "field-label" }, "Rate changes"),
+          rateRows,
+          h("div", {}, h("button", { type: "button", class: "small", onclick: () => addRateRow().focus() }, "+ Rate change"))
+        ),
+        h(
+          "p",
+          { class: "hint" },
+          "A new rate from a date on, for example a raise from 1 January. Time logged before that date keeps the earlier rate, also in reports made later."
+        ),
         h("label", {}, "GitHub project board", board),
         h(
           "p",
@@ -1487,6 +1546,18 @@ async function showReports() {
 
 // --- Manage page ---
 
+// A customer's rate today in Manage, and the next change if one is coming.
+function rateNote(customer) {
+  const today = dateKey(new Date());
+  const now = rateOn(customer, today);
+  const next = (customer.rates || []).find((change) => change.valid_from > today);
+  if (now === null && !next) return null;
+  const parts = [];
+  if (now !== null) parts.push(`${fmtMoney(now)}/h`);
+  if (next) parts.push(`${fmtMoney(next.hourly_rate)}/h from ${next.valid_from}`);
+  return h("span", { class: "rate" }, parts.join(" · "));
+}
+
 const PILL_COLORS = ["gray", "blue", "green", "yellow", "orange", "red", "pink", "purple"];
 
 // The class giving a project's status pill the color its Status option has on the GitHub board.
@@ -1547,7 +1618,7 @@ async function showManage() {
         "span",
         { class: "name" },
         colorTag(item.name, item.color),
-        kind === "customers" && item.hourly_rate !== null ? h("span", { class: "rate" }, `${fmtMoney(item.hourly_rate)}/h`) : null,
+        kind === "customers" ? rateNote(item) : null,
         item.github_project
           ? h("a", { class: "pill github", href: item.github_project, target: "_blank", rel: "noopener noreferrer", title: "Projects follow this GitHub board" }, "GitHub board")
           : item.github_item

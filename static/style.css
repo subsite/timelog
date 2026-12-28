@@ -164,6 +164,11 @@ button.small { padding: 3px 9px; font-size: 13px; }
 .settings-card .settings-group { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .settings-card fieldset { border: 0; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .settings-card legend { font-weight: 600; padding: 0; margin-bottom: 6px; }
+.rate-changes { display: flex; flex-direction: column; gap: 6px; }
+.rate-changes:empty { display: none; }
+.rate-change { display: flex; align-items: center; gap: 8px; }
+.rate-change > :nth-child(2) { flex: 0 0 150px; min-width: 0; }
+.rate-change > input[type="number"] { flex: 1; min-width: 0; }
 .status-filter { border: 1px solid var(--border); border-radius: 6px; padding: 8px 12px 10px; margin: 0; display: flex; flex-direction: column; gap: 6px; }
 .status-filter legend { font-size: 13px; color: var(--muted); padding: 0 4px; }
 .status-filter .hint { margin: 2px 0 0; }
