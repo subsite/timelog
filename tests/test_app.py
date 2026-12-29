@@ -1070,6 +1070,11 @@ def test_rounding_unit_is_split_by_report_groups(client):
     data = report(client, group="month")
     assert [g["billable_seconds"] for g in data["groups"]] == [30 * 60, 30 * 60]
     assert data["total"]["billable_seconds"] == 60 * 60
+    # Per description, each description on the project is rounded, however the report is grouped.
+    set_prefs(client, round_minutes=30, round_scope="description")
+    for group in ("", "project", "project,description"):
+        assert report(client, group=group)["total"]["billable_seconds"] == 60 * 60, group
+    set_prefs(client, round_minutes=30, round_scope="project")
     # Listing a project's descriptions bills no more than the project: the rounding goes on the first.
     for group in ("description", "project,description"):
         data = report(client, group=group)

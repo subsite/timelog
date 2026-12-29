@@ -325,8 +325,8 @@ class Preferences(Body):
     # Billable time is rounded up to the next started step; 0 turns rounding off.
     round_minutes: Literal[0, 5, 6, 10, 15, 30, 60] = 0
     # What one billed unit is: each entry, each day's work on one project and description,
-    # or each project's whole time in the report.
-    round_scope: Literal["entry", "day", "project"] = "entry"
+    # each description on a project in the report, or each project's whole time in the report.
+    round_scope: Literal["entry", "day", "description", "project"] = "entry"
     # Used for customers without their own rate.
     default_rate: Rate = 0
     # Only shown in the interface; amounts are plain numbers.
@@ -2260,8 +2260,8 @@ def row_seconds(row, now):
 def billable_amounts(found, prefs, levels, tz, now):
     """Billable seconds per report row, after rounding each billed unit up to a started step.
 
-    A unit is an entry, one day's work on a project with one description, or a project's whole
-    time in the report, and it is also split by the report's groups: a project grouped by month
+    A unit is an entry, one day's work on a project with one description, one description on a
+    project in the report, or a project's whole time in the report, and it is also split by the report's groups: a project grouped by month
     is rounded once per month. A project is not split by description groups, though, so listing
     its descriptions never bills more than the project alone. A unit is split where the customer's
     rate changes too, so each part is rounded and priced at its own rate. A unit's rounding is
@@ -2278,6 +2278,8 @@ def billable_amounts(found, prefs, levels, tz, now):
             key = row["entry_id"]
         elif prefs.round_scope == "project":
             key = row["project_id"]
+        elif prefs.round_scope == "description":
+            key = (row["project_id"], row["description"])
         else:
             day = datetime.fromtimestamp(row["start_ts"], tz).date()
             key = (day, row["project_id"], row["description"])
