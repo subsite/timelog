@@ -1434,6 +1434,10 @@ async function showReports() {
   }
 
   function renderRows(nodes, depth, path, out) {
+    // Descriptions under a customer or project show no amount: the money is read per project and customer.
+    const levels = [...new Set([form.group1, form.group2, form.group3, form.group4].filter(Boolean))];
+    const above = levels.slice(0, depth);
+    const noAmount = levels[depth] === "description" && (above.includes("project") || above.includes("customer"));
     for (const node of nodes) {
       const key = `${path}/${node.label}`;
       const hasKids = node.children.length > 0;
@@ -1463,7 +1467,7 @@ async function showReports() {
           h("td", { class: "num" }, fmtHM(node.seconds)),
           h("td", { class: "num" }, fmtDecimal(node.seconds)),
           h("td", { class: "num" }, fmtDecimal(node.billable_seconds)),
-          hasRates() ? h("td", { class: "num" }, fmtMoney(node.amount)) : null
+          hasRates() ? h("td", { class: "num" }, noAmount ? "" : fmtMoney(node.amount)) : null
         )
       );
       if (hasKids && !closed) renderRows(node.children, depth + 1, key, out);
@@ -1741,6 +1745,7 @@ function roundingNote() {
   const unit = {
     entry: "per entry",
     day: "per day, project and description",
+    description: "per project and description",
     project: "per project",
   }[S.prefs.round_scope];
   return `Rounded up to started ${S.prefs.round_minutes} min ${unit}`;
@@ -1782,6 +1787,7 @@ async function showSettings() {
   const unit = choice("round_scope", "Round each", [
     ["entry", "Entry"],
     ["day", "Day's work on one project and description"],
+    ["description", "Description on a project (its total in the report)"],
     ["project", "Project (its total in the report)"],
   ]);
   const scope = unit.el;
