@@ -2262,8 +2262,9 @@ def billable_amounts(found, prefs, levels, tz, now):
 
     A unit is an entry, one day's work on a project with one description, or a project's whole
     time in the report, and it is also split by the report's groups: a project grouped by month
-    is rounded once per month. So every group is a whole number of steps. A unit is split where
-    the customer's rate changes too, so each part is rounded and priced at its own rate. A unit's rounding is
+    is rounded once per month. A project is not split by description groups, though, so listing
+    its descriptions never bills more than the project alone. A unit is split where the customer's
+    rate changes too, so each part is rounded and priced at its own rate. A unit's rounding is
     added to its first row, so groups and totals add up to the rounded amounts."""
     amounts = [row_seconds(row, now) if row["billable"] else 0 for row in found]
     step = prefs.round_minutes * 60
@@ -2280,7 +2281,9 @@ def billable_amounts(found, prefs, levels, tz, now):
         else:
             day = datetime.fromtimestamp(row["start_ts"], tz).date()
             key = (day, row["project_id"], row["description"])
-        groups = tuple(group_key(level, levels[:i], row, tz)[0] for i, level in enumerate(levels))
+        # A project is billed as a whole, however its descriptions are listed: only periods split it.
+        split = TIME_GROUPS if prefs.round_scope == "project" else GROUPS
+        groups = tuple(group_key(level, levels[:i], row, tz)[0] for i, level in enumerate(levels) if level in split)
         units.setdefault((key, groups, row["customer_rate"]), []).append(index)
     for indexes in units.values():
         raw = sum(amounts[i] for i in indexes)

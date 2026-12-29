@@ -1067,10 +1067,15 @@ def test_rounding_unit_is_split_by_report_groups(client):
     add_entry(client, project_id, (ts(2026, 11, 2, 9), ts(2026, 11, 2, 9, 10)), description="B")
     set_prefs(client, round_minutes=30, round_scope="project")
     assert report(client, group="")["total"]["billable_seconds"] == 30 * 60
-    for group in ("month", "description"):
+    data = report(client, group="month")
+    assert [g["billable_seconds"] for g in data["groups"]] == [30 * 60, 30 * 60]
+    assert data["total"]["billable_seconds"] == 60 * 60
+    # Listing a project's descriptions bills no more than the project: the rounding goes on the first.
+    for group in ("description", "project,description"):
         data = report(client, group=group)
-        assert [g["billable_seconds"] for g in data["groups"]] == [30 * 60, 30 * 60], group
-        assert data["total"]["billable_seconds"] == 60 * 60
+        rows = data["groups"] if group == "description" else data["groups"][0]["children"]
+        assert [g["billable_seconds"] for g in rows] == [20 * 60, 10 * 60], group
+        assert data["total"]["billable_seconds"] == 30 * 60
     months = report(client, group="project,month,day,description")["groups"][0]["children"]
     assert [m["billable_seconds"] for m in months] == [30 * 60, 30 * 60]
     rows = read_csv(client.get("/api/report.csv", params={"tz": "Europe/Helsinki", "mode": "detail", "group": "month"}))

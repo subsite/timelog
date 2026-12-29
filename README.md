@@ -202,7 +202,7 @@ Then choose **Settings** in the extension's menu (or open it in the Extensions a
 
 Under **Settings**: theme (system, day, night), date format (ISO text with a calendar button, or the browser's locale), billing rounding, currency (EUR by default) and a default hourly rate. A customer's own rate is set under **Manage → Edit**, and so are rate changes (see below). The currency is only a display label: amounts are plain numbers, and CSV exports have no currency.
 
-Billing rounding rounds billable time up to the next started step (for example 30 minutes), per entry, per day's work on one project and description, or per project (its whole time in the report's date range). Rounding is done within each row of a report, so every row bills whole steps: grouped by month, a project is rounded once per month, and the total is the sum of the rows. It changes billable hours and amounts in reports and CSV exports, never the tracked time.
+Billing rounding rounds billable time up to the next started step (for example 30 minutes), per entry, per day's work on one project and description, or per project (its whole time in the report's date range). Rounding is done within each period of a report: grouped by month, a project is rounded once per month, and the total is the sum of the rows. Per project, listing a project's descriptions does not round each of them: the project is still rounded once, and the rounding is added to its first description. It changes billable hours and amounts in reports and CSV exports, never the tracked time.
 
 ### Rate changes
 
