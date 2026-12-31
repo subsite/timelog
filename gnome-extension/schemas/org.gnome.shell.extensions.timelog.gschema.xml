@@ -14,8 +14,8 @@
     <key name="max-chars" type="i">
       <range min="0" max="100"/>
       <default>30</default>
-      <summary>Longest description shown in the top bar</summary>
-      <description>Longer descriptions are cut short; 0 shows only the time.</description>
+      <summary>Longest project name shown in the top bar</summary>
+      <description>Longer names are cut short; 0 shows only the time.</description>
     </key>
     <key name="panel-box" type="s">
       <choices>

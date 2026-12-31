@@ -22,7 +22,7 @@ export default class TimelogPreferences extends ExtensionPreferences {
 
         const display = new Adw.PreferencesGroup({title: 'Top bar'});
         const chars = Adw.SpinRow.new_with_range(0, 100, 1);
-        chars.title = 'Longest description';
+        chars.title = 'Longest project name';
         chars.subtitle = 'Characters shown next to the time; 0 shows only the time';
         settings.bind('max-chars', chars, 'value', Gio.SettingsBindFlags.DEFAULT);
         const idle = new Adw.SwitchRow({
